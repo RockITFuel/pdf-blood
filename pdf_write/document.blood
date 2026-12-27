@@ -1,0 +1,144 @@
+/// A new PDF: pages with text, lines and rectangles.
+namespace pdf.write
+
+@derive(Copy, Eq, Show)
+pub enum Typeface {
+    Courier, CourierBold, CourierOblique, CourierBoldOblique, Helvetica, HelveticaBold, HelveticaOblique, HelveticaBoldOblique, Times, TimesBold, TimesItalic,
+    TimesBoldItalic
+}
+
+/// Of the document that made it.
+@derive(Copy, Eq)
+pub struct Page { priv index: u64 }
+
+/// Each part from 0 to 1.
+@derive(Copy, Eq, Show)
+pub struct Colour { red: f64, green: f64, blue: f64 }
+
+/// Where the text starts, on its base line, in points from the bottom left.
+@derive(Copy)
+pub struct TextStyle { x: f64 = 0.0, y: f64 = 0.0, size: f64 = 24.0, face: Typeface = .Helvetica, colour: Option<Colour> = .None }
+
+@derive(Copy)
+pub struct LineStyle { width: f64 = 1.0, colour: Colour = Colour { red: 0.0, green: 0.0, blue: 0.0 } }
+
+@derive(Copy, Eq, Show)
+pub struct Rectangle { x: f64, y: f64, width: f64, height: f64 }
+
+struct Draft { width: f64, height: f64, content: std.bytes.Bytes, faces: Vec<Typeface> }
+
+pub struct Document {
+    priv drafts: Vec<Draft>
+    /// In the order they were first used.
+    priv faces: Vec<Typeface>
+    pub title: Option<str>
+    pub author: Option<str>
+    pub creator: Option<str>
+    pub producer: Option<str>
+    /// In seconds since 1970, UTC.
+    pub created: Option<i64>
+    pub modified: Option<i64>
+    /// Smaller files.
+    pub compress: bool
+}
+
+pub const A4: (f64, f64) = (595.28, 841.89)
+
+pub fn Document.new() -> Document {
+    Document { drafts: [], faces: [], title: .None, author: .None, creator: .None, producer: .None, created: .None, modified: .None, compress: false }
+}
+
+pub fn Document.add_page(mut d: Document, width: f64, height: f64) -> Page {
+    d.drafts.push(Draft { width, height, content: std.bytes.Bytes.new(), faces: [] })
+    Page { index: d.drafts.len() - 1 }
+}
+
+pub fn Document.page_count(d: Document) -> u64 { d.drafts.len() }
+
+/// The name the file gives a font: its place, counted from 1.
+pub fn Document.use_font(mut d: Document, face: Typeface) -> u64 {
+    for i in 0..d.faces.len() { if d.faces[i] == face { return i + 1 } }
+    d.faces.push(face)
+    d.faces.len()
+}
+
+pub fn Typeface.name(t: Typeface) -> str {
+    match t {
+        .Courier => "Courier", .CourierBold => "Courier-Bold", .CourierOblique => "Courier-Oblique", .CourierBoldOblique => "Courier-BoldOblique",
+        .Helvetica => "Helvetica", .HelveticaBold => "Helvetica-Bold", .HelveticaOblique => "Helvetica-Oblique", .HelveticaBoldOblique => "Helvetica-BoldOblique",
+        .Times => "Times-Roman", .TimesBold => "Times-Bold", .TimesItalic => "Times-Italic", .TimesBoldItalic => "Times-BoldItalic",
+    }
+}
+
+/// The characters of Windows-1252 that are not in Latin-1, by their byte from 0x80 on; 0 for none.
+priv const WINDOWS: [u32; 32] = [
+    0x20ac, 0, 0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021, 0x02c6, 0x2030, 0x0160, 0x2039, 0x0152, 0, 0x017d, 0,
+    0, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x02dc, 0x2122, 0x0161, 0x203a, 0x0153, 0, 0x017e, 0x0178,
+]
+
+/// Text as these fonts take it. A character they do not have becomes `?`, and one outside the basic plane two.
+priv fn windows_text(text: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(text.len())
+    for c in text.chars() {
+        if (c >= 0x20 && c <= 0x7e) || (c >= 0xa0 && c <= 0xff) { out.push(c.to_u8()); continue }
+        let found: u8 = '?'
+        for i in 0u64..32 { if WINDOWS[i] == c && c != 0 { found = 0x80 + i.to_u8() } }
+        out.push(found)
+        if c > 0xffff { out.push('?') }
+    }
+    out
+}
+
+/// In points.
+pub fn text_width(text: str, face: Typeface, size: f64) -> f64 {
+    let font = pdf.object.standard_font(face.name()) ?? 0
+    let total: f64 = 0.0
+    for b in windows_text(text) { total += pdf.object.standard_width(font, pdf.object.Encoding.WinAnsi.glyph(b.to_u64())) ?? 0.0 }
+    total * size / 1000.0
+}
+
+priv fn push_numbers(mut out: std.bytes.Bytes, values: [f64], operator: str) {
+    for value in values {
+        pdf.object.push_number(mut out, value)
+        out.push_byte(' ')
+    }
+    out.push_str(operator)
+    out.push_byte('\n')
+}
+
+pub fn Document.text(mut d: Document, page: Page, text: str, style: TextStyle) {
+    let font = d.use_font(style.face)
+    let i = page.index
+    if !d.drafts[i].faces.contains(style.face) { d.drafts[i].faces.push(style.face) }
+    d.drafts[i].content.push_str("q\n")
+    if style.colour is .Some(c) { push_numbers(mut d.drafts[i].content, [c.red, c.green, c.blue], "rg") }
+    d.drafts[i].content.push_str("BT\n/F$font ")
+    push_numbers(mut d.drafts[i].content, [style.size], "Tf")
+    push_numbers(mut d.drafts[i].content, [1.0, 0.0, 0.0, 1.0, style.x, style.y], "Tm")
+    pdf.object.push_literal_string(mut d.drafts[i].content, windows_text(text))
+    d.drafts[i].content.push_str(" Tj\nET\nQ\n")
+}
+
+pub fn Document.line(mut d: Document, page: Page, from: (f64, f64), to: (f64, f64), style: LineStyle = LineStyle {}) {
+    let i = page.index
+    d.drafts[i].content.push_str("q\n")
+    push_numbers(mut d.drafts[i].content, [style.colour.red, style.colour.green, style.colour.blue], "RG")
+    push_numbers(mut d.drafts[i].content, [style.width], "w")
+    push_numbers(mut d.drafts[i].content, [from.0, from.1], "m")
+    push_numbers(mut d.drafts[i].content, [to.0, to.1], "l")
+    d.drafts[i].content.push_str("S\nQ\n")
+}
+
+/// Filled, outlined, or both; without either, nothing.
+pub fn Document.rectangle(mut d: Document, page: Page, shape: Rectangle, fill: Option<Colour> = .None, outline: Option<LineStyle> = .None) {
+    if fill.is_none() && outline.is_none() { return }
+    let i = page.index
+    d.drafts[i].content.push_str("q\n")
+    if fill is .Some(c) { push_numbers(mut d.drafts[i].content, [c.red, c.green, c.blue], "rg") }
+    if outline is .Some(line) {
+        push_numbers(mut d.drafts[i].content, [line.colour.red, line.colour.green, line.colour.blue], "RG")
+        push_numbers(mut d.drafts[i].content, [line.width], "w")
+    }
+    push_numbers(mut d.drafts[i].content, [shape.x, shape.y, shape.width, shape.height], "re")
+    d.drafts[i].content.push_str(if fill.is_none() { "S\nQ\n" } else if outline.is_none() { "f\nQ\n" } else { "B\nQ\n" })
+}

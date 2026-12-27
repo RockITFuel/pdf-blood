@@ -1,0 +1,6 @@
+/// The ciphers of encrypted PDFs, which `std.crypto` does not have: RC4, AES in CBC mode and the hash of PDF 2.0. Pure.
+Package {
+    name: "pdf_crypt"
+    version: "0.1.0"
+    caps: []
+}

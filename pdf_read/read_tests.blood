@@ -1,0 +1,166 @@
+/// The reader on files small enough to read here.
+namespace pdf.read
+
+/// Objects numbered from 1, with a right table. Object 1 is the catalog.
+priv fn file_of(objects: [str], packed_trailer: str = "") -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.7\n")
+    let offsets: Vec<u64> = []
+    for i in 0..objects.len() {
+        offsets.push(out.len())
+        out.push_str("${i + 1} 0 obj\n${objects[i]}\nendobj\n")
+    }
+    let table = out.len()
+    out.push_str("xref\n0 ${objects.len() + 1}\n0000000000 65535 f \n")
+    for offset in offsets {
+        let digits: str = ""
+        std.text.push_u64_pad_start(mut digits, offset, 10, std.text.Char('0'))
+        out.push_str("$digits 00000 n \n")
+    }
+    out.push_str("trailer\n<< /Size ${objects.len() + 1} /Root 1 0 R $packed_trailer >>\nstartxref\n$table\n%%EOF\n")
+    out.into_vec()
+}
+
+priv fn page_file(content: str, trailer: str = "") -> Vec<u8> {
+    file_of([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 100] /Rotate 90 >>",
+        "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /CropBox [10 10 150 300] /Resources << /Font << /F1 5 0 R >> >> >>",
+        "<< /Length ${content.len()} >>\nstream\n$content\nendstream",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ], trailer)
+}
+
+priv fn steps(d: Drawing) -> Vec<Step> {
+    let out: Vec<Step> = []
+    let at = Cursor.new()
+    while d.next(mut at) is .Some(step) { out.push(step) }
+    out
+}
+
+test "a page takes its size and turn from the nodes above it" {
+    let d = open(page_file(""))?
+    assert d.pages.len() == 1
+    assert d.pages[0].view == [10.0, 10.0, 150.0, 100.0]
+    assert d.pages[0].rotate == 90
+    assert d.pages[0].width() == 90.0
+    assert d.pages[0].height() == 140.0
+    assert !d.repaired
+}
+
+test "text has its place, its size and its width" {
+    let d = open(page_file("BT /F1 10 Tf 20 50 Td (Hi) Tj 0 -20 Td (there) Tj ET"))?
+    let items = d.text(0)?
+    assert items.len() == 2
+    assert items[0].text == "Hi"
+    assert items[0].line_end
+    assert items[0].transform == [10.0, 0.0, 0.0, 10.0, 20.0, 50.0]
+    // H is 722 wide and i 222, in thousandths of the size.
+    assert (items[0].width - 9.44).abs() < 0.000001
+    assert d.font_name(items[1].font) == "Helvetica"
+    assert items[1].text == "there"
+}
+
+test "a gap is a space, a wide one a piece of its own" {
+    let d = open(page_file("BT /F1 10 Tf 20 50 Td [(a) -300 (b) -2000 (c)] TJ ET"))?
+    let items = d.text(0)?
+    assert [item.text.clone() for item in items] == ["a b", " ", "c"]
+}
+
+test "paths have pdf.js's place in the page and end closed" {
+    let d = open(page_file("q 2 w 1 0 0 RG 10 20 30 40 re S Q 0 0 m 5 5 l h f"))?
+    let drawing = d.drawing(0)?
+    let found = steps(drawing)
+    assert drawing.operators == 6
+    assert found.len() == 6
+    assert found[0] == .Save
+    assert found[1] == .LineWidth(2.0)
+    assert found[2] == .StrokeColour(0xff0000)
+    let .Path { paint, from, to, index } = found[3] else { assert false; return }
+    assert paint == .Stroke
+    assert index == 3
+    assert drawing.points(from, to).to_vec() == [MOVE, 10.0, 20.0, LINE, 40.0, 20.0, LINE, 40.0, 60.0, LINE, 10.0, 60.0, CLOSE]
+}
+
+test "what a page leaves open is closed" {
+    let d = open(page_file("q q /T BMC 1 1 m"))?
+    let found = steps(d.drawing(0)?)
+    assert found[found.len() - 3] == .MarkedEnd
+    assert found[found.len() - 1] == .Restore
+}
+
+test "a file without its end is searched for objects" {
+    let whole = page_file("BT /F1 10 Tf 20 50 Td (still here) Tj ET")
+    let end = std.bytes.find(whole, 0, whole.len(), b"startxref")
+    let d = open(whole[0..end].to_vec())?
+    assert d.repaired
+    assert d.text(0)?[0].text == "still here"
+}
+
+test "refusals say why" {
+    assert (try open(b"no pdf at all")).err() == Option<Error>.Some(.NotPdf)
+    assert (try open([])).err() == Option<Error>.Some(.NotPdf)
+    assert (try open(page_file("", "/Encrypt << /Filter /Standard >>"))).err() == Option<Error>.Some(.Encrypted)
+    let d = open(page_file(""))?
+    assert (try d.text(1)).err() == Option<Error>.Some(.NoSuchPage)
+}
+
+test "a page over its limit is refused, not cut off" {
+    let limits = Limits { max_operators: 3 }
+    let d = open(page_file("q Q q Q"), limits)?
+    assert (try d.drawing(0)).err() == Option<Error>.Some(.TooLarge)
+    assert (try d.text(0)).err() == Option<Error>.Some(.TooLarge)
+}
+
+test "a damaged stream gives what stands before the damage" {
+    let text = std.bytes.Bytes.new()
+    for i in 0u64..20_000 { text.push_str("${i * 7919 % 100_003} ") }
+    let packed = std.compress.deflate.deflate_zlib(text)
+    let middle = packed.len() / 2
+    for i in middle..middle + 40 { packed[i] = 0xff }
+    let out = inflate(packed, 1_000_000)
+    let same = text.len() / 4
+    assert out.len() > same
+    assert std.bytes.eq(out[0..same], text.view_of()[0..same])
+}
+
+test "the other filters" {
+    let none = pdf.object.Dict.new()
+    assert apply_filter("ASCIIHexDecode", b"48 65 6C6c 6F>", none, 100) == Option<Vec<u8>>.Some(b"Hello")
+    assert apply_filter("ASCII85Decode", b"87cURDZ~>", none, 100) == Option<Vec<u8>>.Some(b"Hello")
+    assert apply_filter("RunLengthDecode", b"\x02abc\xfed\x80", none, 100) == Option<Vec<u8>>.Some(b"abcddd")
+    assert apply_filter("LZWDecode", b"\x80\x0b\x60\x50\x22\x0c\x0c\x85\x01", none, 100) == Option<Vec<u8>>.Some(b"-----A---B")
+    assert apply_filter("DCTDecode", b"x", none, 100).is_none()
+}
+
+test "each way a row of a table is made smaller" {
+    let data: Vec<u8> = [0, 1, 2, 3, 1, 1, 1, 1, 2, 1, 1, 1, 3, 2, 2, 2, 4, 1, 1, 1]
+    assert undo_png(data, 3, 1) == [1, 2, 3, 1, 2, 3, 2, 3, 4, 3, 5, 6, 4, 6, 7]
+}
+
+test "objects as they are really written" {
+    let at: u64 = 0
+    let .Dictionary(d) = parse_object(b"<</A#20B[1 -2.5 3 0 R(a\\(b\\)\\101\\\n)<4 1 4>]/C/D%x\n/E null>>", mut at)? else { assert false; return }
+    assert d.keys == ["A B", "C", "E"]
+    let .Array(items) = d.values[0] else { assert false; return }
+    assert items[1] == .Number(-2.5)
+    assert items[2] == .Ref { number: 3, generation: 0 }
+    assert items[3] == .Text { bytes: b"a(b)A", hex: false }
+    assert items[4] == .Text { bytes: b"A@", hex: false }
+}
+
+/// Any bytes at all: read or refused, never a trap.
+test "random bytes in a page" (seed: u64) {
+    let words = ["q ", "Q ", "BT ", "ET ", "/F1 9 Tf ", "(x) Tj ", "[", "]", "<<", ">>", "(", ")", "<", ">", "1 ", "-", ".", "0 0 m ", "9 9 l ", "S ", "BI ", "ID ", "EI ", "/ ", "%", "\n", "scn ", "Do ", "BDC ", "EMC "]
+    let state = seed * 7919 + 1
+    for _ in 0..300 {
+        let content: str = ""
+        for _ in 0..60 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            content.push(words[(state >> 33) % words.len()])
+        }
+        let d = open(page_file(content))?
+        assert (try d.text(0)).is_ok()
+        assert (try d.drawing(0)).is_ok()
+    }
+}

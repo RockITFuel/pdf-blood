@@ -1,0 +1,201 @@
+/// Colour spaces, and a colour in one as red, green and blue: with the same arithmetic as pdf.js, so with the same rounding.
+namespace pdf.read
+
+enum Space {
+    Gray
+    Rgb
+    Cmyk
+    CalGray { gamma: f64 }
+    CalRgb { white: [f64; 3], black: [f64; 3], gamma: [f64; 3], matrix: [f64; 9] }
+    Lab { white: [f64; 3], range: [f64; 4] }
+    /// A colour per number, already as red, green and blue.
+    Indexed(Vec<u32>)
+    /// An ink: its function gives the colour in another space.
+    Tint { base: u32, function: Function }
+    Pattern
+}
+
+const GRAY: u32 = 0
+const RGB: u32 = 1
+const CMYK: u32 = 2
+const PATTERN: u32 = 3
+
+fn device_spaces() -> Vec<Space> { [.Gray, .Rgb, .Cmyk, .Pattern] }
+
+/// The number of a colour space in `spaces`. What cannot be read counts as gray, as in pdf.js.
+fn Document.space(mut d: Document, value: pdf.object.Object, scope: u32, depth: u64 = 0) -> u32 {
+    if depth > 8 { return GRAY }
+    match move d.resolve(value) {
+        .Name(name) => match name {
+            "G" | "DeviceGray" => GRAY,
+            "RGB" | "DeviceRGB" => RGB,
+            "CMYK" | "DeviceCMYK" => CMYK,
+            "Pattern" => PATTERN,
+            _ => {
+                let resources = d.resources.scopes[scope.to_u64()].dict.clone()
+                let .Some(named) = d.dict(resources, "ColorSpace") else { return GRAY }
+                let .Some(found) = named.get_view(name) else { return GRAY }
+                d.space(found, scope, depth + 1)
+            },
+        },
+        .Array(items) => if items.is_empty() { GRAY } else { d.space_of(items, scope, depth) },
+        _ => GRAY,
+    }
+}
+
+priv fn Document.add_space(mut d: Document, move space: Space) -> u32 {
+    d.resources.spaces.push(move space)
+    (d.resources.spaces.len() - 1).to_u32()
+}
+
+priv fn Document.space_of(mut d: Document, items: [pdf.object.Object], scope: u32, depth: u64) -> u32 {
+    let .Name(kind) = d.resolve(items[0]) else { return GRAY }
+    let parms = if items.len() > 1 { match move d.resolve(items[1]) { .Dictionary(found) => found, _ => pdf.object.Dict.new() } } else { pdf.object.Dict.new() }
+    match kind {
+        "CalGray" => {
+            if d.white_of(parms) is .None { return GRAY }
+            d.add_space(.CalGray { gamma: std.f64.max(d.number(parms, "Gamma") ?? 1.0, 1.0) })
+        },
+        "CalRGB" => {
+            let .Some(white) = d.white_of(parms) else { return GRAY }
+            let gamma = d.numbers(parms, "Gamma", 3) ?? [1.0, 1.0, 1.0]
+            let m = d.numbers(parms, "Matrix", 9) ?? [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+            let k = d.numbers(parms, "BlackPoint", 3) ?? [0.0, 0.0, 0.0]
+            d.add_space(.CalRgb { white, black: [k[0], k[1], k[2]], gamma: [gamma[0], gamma[1], gamma[2]], matrix: [m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8]] })
+        },
+        "Lab" => {
+            let .Some(white) = d.white_of(parms) else { return GRAY }
+            let r = d.numbers(parms, "Range", 4) ?? [-100.0, 100.0, -100.0, 100.0]
+            d.add_space(.Lab { white, range: [r[0], r[1], r[2], r[3]] })
+        },
+        // Without its profile: the space it names as the alternative, or the one with as many parts.
+        "ICCBased" => {
+            let count = d.whole(parms, "N") ?? 0
+            if parms.get_view("Alternate") is .Some(other) {
+                let space = d.space(other, scope, depth + 1)
+                if d.resources.spaces[space.to_u64()].parts() == count { return space }
+            }
+            match count { 3 => RGB, 4 => CMYK, _ => GRAY }
+        },
+        "Indexed" | "I" if items.len() > 3 => {
+            let base = d.space(items[1], scope, depth + 1)
+            let count = std.num.clamp(d.resolve(items[2]).as_whole() ?? 0, 0, 255).to_u64() + 1
+            let table: Vec<u8> = if items[3] is .Ref { number, .. } { d.stream_bytes(number) ?? [] } else { [] }
+            if move d.resolve(items[3]) is .Text { bytes, .. } { table = bytes }
+            let size = std.num.max(d.resources.spaces[base.to_u64()].parts(), 1).to_u64()
+            let palette: Vec<u32> = []
+            for i in 0..count {
+                let parts = [if i * size + p < table.len() { table[i * size + p].to_f64() / 255.0 } else { 0.0 } for p in 0..size]
+                if d.resources.spaces[base.to_u64()] is .Lab { range, .. } {
+                    parts = [parts[0] * 100.0, range[0] + parts[1] * (range[1] - range[0]), range[2] + parts[2] * (range[3] - range[2])]
+                }
+                palette.push(colour_in(d.resources.spaces, base, parts))
+            }
+            d.add_space(.Indexed(palette))
+        },
+        "Separation" | "DeviceN" if items.len() > 3 => {
+            let base = d.space(items[2], scope, depth + 1)
+            let .Some(function) = d.function(items[3]) else { return GRAY }
+            d.add_space(.Tint { base, function })
+        },
+        "Pattern" => PATTERN,
+        "DeviceGray" | "G" | "DeviceRGB" | "RGB" | "DeviceCMYK" | "CMYK" => d.space(.Name(kind.clone()), scope, depth + 1),
+        _ => GRAY,
+    }
+}
+
+priv fn Document.white_of(mut d: Document, parms: pdf.object.Dict) -> Option<[f64; 3]> {
+    let .Some(w) = d.numbers(parms, "WhitePoint", 3) else { return .None }
+    if w[0] < 0.0 || w[2] < 0.0 || w[1] != 1.0 { .None } else { .Some([w[0], w[1], w[2]]) }
+}
+
+/// How many numbers make a colour; 0 when it cannot be the alternative of another space.
+priv fn Space.parts(s: Space) -> i64 {
+    match s { .Gray | .CalGray { .. } | .Indexed(_) => 1, .Rgb | .CalRgb { .. } | .Lab { .. } => 3, .Cmyk => 4, .Tint { .. } | .Pattern => 0 }
+}
+
+/// As storing in a `Uint8ClampedArray` rounds: to the nearest, halves to even.
+priv fn channel(x: f64) -> u32 { if x > 0.0 { std.f64.min(x, 255.0).round_ties_even().to_u32() } else { 0 } }
+
+priv fn packed(r: f64, g: f64, b: f64) -> u32 { channel(r) * 65536 + channel(g) * 256 + channel(b) }
+
+priv fn single(x: f64) -> f64 { x.to_f32().to_f64() }
+
+/// `0xRRGGBB`. A part that is missing counts as 0.
+fn colour_in(spaces: [Space], space: u32, c: [f64]) -> u32 {
+    match spaces[space.to_u64()] {
+        .Gray => packed(at(c, 0) * 255.0, at(c, 0) * 255.0, at(c, 0) * 255.0),
+        .Rgb => packed(at(c, 0) * 255.0, at(c, 1) * 255.0, at(c, 2) * 255.0),
+        .Cmyk => cmyk(at(c, 0), at(c, 1), at(c, 2), at(c, 3)),
+        .CalGray { gamma } => {
+            let value = std.f64.max(295.8 * at(c, 0).pow(gamma).pow(0.3333333333333333) - 40.8, 0.0)
+            packed(value, value, value)
+        },
+        .CalRgb { white, black, gamma, matrix } => cal_rgb(c, white, black, gamma, matrix),
+        .Lab { white, range } => {
+            let m = (at(c, 0) + 16.0) / 116.0
+            let x = white[0] * lab_curve(m + clamp(at(c, 1), range[0], range[1]) / 500.0)
+            let y = white[1] * lab_curve(m)
+            let z = white[2] * lab_curve(m - clamp(at(c, 2), range[2], range[3]) / 200.0)
+            if white[2] < 1.0 {
+                packed((x * 3.1339 + y * -1.617 + z * -0.4906).sqrt() * 255.0, (x * -0.9785 + y * 1.916 + z * 0.0333).sqrt() * 255.0, (x * 0.072 + y * -0.229 + z * 1.4057).sqrt() * 255.0)
+            } else {
+                packed((x * 3.2406 + y * -1.5372 + z * -0.4986).sqrt() * 255.0, (x * -0.9689 + y * 1.8758 + z * 0.0415).sqrt() * 255.0, (x * 0.0557 + y * -0.204 + z * 1.057).sqrt() * 255.0)
+            }
+        },
+        .Indexed(palette) => palette[clamp((at(c, 0) + 0.5).floor(), 0.0, palette.len().to_f64() - 1.0).to_u64()],
+        .Tint { base, function } => colour_in(spaces, base, [single(value) for value in function.apply(c)]),
+        .Pattern => 0,
+    }
+}
+
+priv fn at(c: [f64], i: u64) -> f64 { if i < c.len() { c[i] } else { 0.0 } }
+
+priv fn lab_curve(x: f64) -> f64 { if x >= 6.0 / 29.0 { x * x * x } else { 108.0 / 841.0 * (x - 4.0 / 29.0) } }
+
+priv fn cmyk(c: f64, m: f64, y: f64, k: f64) -> u32 {
+    packed(
+        255.0 + c * (-4.387332384609988 * c + 54.48615194189176 * m + 18.82290502165302 * y + 212.25662451639585 * k + -285.2331026137004) + m * (1.7149763477362134 * m - 5.6096736904047315 * y + -17.873870861415444 * k - 5.497006427196366) + y * (-2.5217340131683033 * y - 21.248923337353073 * k + 17.5119270841813) + k * (-21.86122147463605 * k - 189.48180835922747),
+        255.0 + c * (8.841041422036149 * c + 60.118027045597366 * m + 6.871425592049007 * y + 31.159100130055922 * k + -79.2970844816548) + m * (-15.310361306967817 * m + 17.575251261109482 * y + 131.35250912493976 * k - 190.9453302588951) + y * (4.444339102852739 * y + 9.8632861493405 * k - 24.86741582555878) + k * (-20.737325471181034 * k - 187.80453709719578),
+        255.0 + c * (0.8842522430003296 * c + 8.078677503112928 * m + 30.89978309703729 * y - 0.23883238689178934 * k + -14.183576799673286) + m * (10.49593273432072 * m + 63.02378494754052 * y + 50.606957656360734 * k - 112.23884253719248) + y * (0.03296041114873217 * y + 115.60384449646641 * k + -193.58209356861505) + k * (-22.33816807309886 * k - 180.12613974708367),
+    )
+}
+
+priv fn product(m: [f64; 9], v: [f64; 3]) -> [f64; 3] {
+    [
+        single(single(m[0]) * v[0] + single(m[1]) * v[1] + single(m[2]) * v[2]),
+        single(single(m[3]) * v[0] + single(m[4]) * v[1] + single(m[5]) * v[2]),
+        single(single(m[6]) * v[0] + single(m[7]) * v[1] + single(m[8]) * v[2]),
+    ]
+}
+
+priv const BRADFORD: [f64; 9] = [0.8951, 0.2664, -0.1614, -0.7502, 1.7135, 0.0367, 0.0389, -0.0685, 1.0296]
+priv const BRADFORD_BACK: [f64; 9] = [0.9869929, -0.1470543, 0.1599627, 0.4323053, 0.5183603, 0.0492912, -0.0085287, 0.0400428, 0.9684867]
+priv const XYZ_TO_RGB: [f64; 9] = [3.2404542, -1.5371385, -0.4985314, -0.9692660, 1.8760108, 0.0415560, 0.0556434, -0.2040259, 1.0572252]
+
+/// To a white of (1, 1, 1), the black point out, then to the white of a screen (D65).
+priv fn cal_rgb(c: [f64], white: [f64; 3], black: [f64; 3], gamma: [f64; 3], m: [f64; 9]) -> u32 {
+    let a = clamp(at(c, 0), 0.0, 1.0).pow(gamma[0])
+    let b = clamp(at(c, 1), 0.0, 1.0).pow(gamma[1])
+    let g = clamp(at(c, 2), 0.0, 1.0).pow(gamma[2])
+    let xyz: [f64; 3] = [single(m[0] * a + m[3] * b + m[6] * g), single(m[1] * a + m[4] * b + m[7] * g), single(m[2] * a + m[5] * b + m[8] * g)]
+    if white[0] != 1.0 || white[2] != 1.0 {
+        let l = product(BRADFORD, xyz)
+        xyz = product(BRADFORD_BACK, [single(l[0] / white[0]), single(l[1] / white[1]), single(l[2] / white[2])])
+    }
+    if black[0] != 0.0 || black[1] != 0.0 || black[2] != 0.0 {
+        for i in 0..3 {
+            let scale = 1.0 / (1.0 - lightness(black[i]))
+            xyz[i] = single(xyz[i] * scale + 1.0 - scale)
+        }
+    }
+    let l = product(BRADFORD, xyz)
+    let rgb = product(XYZ_TO_RGB, product(BRADFORD_BACK, [single(l[0] * 0.95047), l[1], single(l[2] * 1.08883)]))
+    packed(screen_curve(rgb[0]) * 255.0, screen_curve(rgb[1]) * 255.0, screen_curve(rgb[2]) * 255.0)
+}
+
+priv fn lightness(l: f64) -> f64 { if l < 0.0 { -lightness(-l) } else if l > 8.0 { ((l + 16.0) / 116.0).pow(3.0) } else { l * ((24.0f64 / 116.0).pow(3.0) / 8.0) } }
+
+priv fn screen_curve(x: f64) -> f64 {
+    if x <= 0.0031308 { clamp(12.92 * x, 0.0, 1.0) } else if x >= 0.99554525 { 1.0 } else { clamp(1.055 * x.pow(1.0 / 2.4) - 0.055, 0.0, 1.0) }
+}

@@ -1,0 +1,9 @@
+Workspace {
+    toolchain: "0.0.25"
+    members: [
+        "pdf_object"
+        "pdf_read"
+        "pdf_write"
+        "pdf_crypt"
+    ]
+}

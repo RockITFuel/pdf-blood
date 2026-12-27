@@ -1,0 +1,187 @@
+/// Objects by number and the bytes of their streams, read when asked for: a drawing of 50 MB is never read whole.
+namespace pdf.read
+
+/// A stream as it stands in the file: `[from, to)` are its packed bytes.
+priv struct Span { dict: pdf.object.Dict, from: u64, to: u64 }
+
+/// The object behind a reference; anything else is itself. A reference to nothing is null.
+fn Document.resolve(mut d: Document, value: pdf.object.Object) -> pdf.object.Object {
+    let .Ref { number, .. } = value else { return value.clone() }
+    let found = d.object(number)
+    // A reference to a reference is not allowed, but it is followed; a circle of them ends.
+    for _ in 0..8 {
+        let .Ref { number: next, .. } = found else { return found }
+        found = d.object(next)
+    }
+    .Null
+}
+
+fn Document.get(mut d: Document, dict: pdf.object.Dict, key: str) -> pdf.object.Object {
+    let .Some(value) = dict.get_view(key) else { return .Null }
+    d.resolve(value)
+}
+
+fn Document.dict(mut d: Document, dict: pdf.object.Dict, key: str) -> Option<pdf.object.Dict> {
+    match move d.get(dict, key) { .Dictionary(found) => .Some(found), _ => .None }
+}
+
+fn Document.array(mut d: Document, dict: pdf.object.Dict, key: str) -> Option<Vec<pdf.object.Object>> {
+    match move d.get(dict, key) { .Array(items) => .Some(items), _ => .None }
+}
+
+fn Document.name(mut d: Document, dict: pdf.object.Dict, key: str) -> Option<str> {
+    match move d.get(dict, key) { .Name(name) => .Some(name), _ => .None }
+}
+
+fn Document.number(mut d: Document, dict: pdf.object.Dict, key: str) -> Option<f64> { d.get(dict, key).as_number() }
+
+fn Document.whole(mut d: Document, dict: pdf.object.Dict, key: str) -> Option<i64> { d.get(dict, key).as_whole() }
+
+/// An array of exactly `count` numbers, else `None`.
+fn Document.numbers(mut d: Document, dict: pdf.object.Dict, key: str, count: u64) -> Option<Vec<f64>> {
+    let .Some(items) = d.array(dict, key) else { return .None }
+    let out: Vec<f64> = []
+    for item in items {
+        let .Some(value) = d.resolve(item).as_number() else { return .None }
+        out.push(value)
+    }
+    if out.len() == count { .Some(out) } else { .None }
+}
+
+/// Of a stream, its dictionary.
+fn Document.object(mut d: Document, number: u32) -> pdf.object.Object {
+    if number.to_u64() >= d.places.len() { return .Null }
+    match d.places[number.to_u64()] {
+        .Unknown | .Free => .Null,
+        .At { .. } => {
+            let .Some(at) = d.body_of(number) else { return .Null }
+            parse_object(d.data, mut at) ?? .Null
+        },
+        .Packed { stream } => {
+            d.load_pack(stream)
+            let .Some(pack) = d.packs.get_view(stream) else { return .Null }
+            let .Some(start) = pack.starts.get_view(number) else { return .Null }
+            let at = start.to_owned()
+            parse_object(pack.data, mut at) ?? .Null
+        },
+    }
+}
+
+/// Where the object itself starts, behind `5 0 obj`.
+fn Document.body_of(mut d: Document, number: u32) -> Option<u64> {
+    if number.to_u64() >= d.places.len() { return .None }
+    let .At { offset, .. } = d.places[number.to_u64()] else { return .None }
+    if offset == 0 { return .None }
+    let at = offset
+    if take_digits(d.data, mut at) is .Some(found) {
+        if found == number.to_u64() && take_digits(d.data, mut at).is_some() && take_word(d.data, mut at, b"obj") { return .Some(at) }
+    }
+    d.misplaced = true
+    .None
+}
+
+fn Document.stream(mut d: Document, number: u32) -> Option<Span> {
+    let .Some(at) = d.body_of(number) else { return .None }
+    d.stream_from(at)
+}
+
+/// The stream whose dictionary starts at `from`. When `/Length` does not lead to its end, the end is searched for.
+fn Document.stream_from(mut d: Document, from: u64) -> Option<Span> {
+    let at = from
+    let .Dictionary(dict) = parse_object(d.data, mut at) ?? .Null else { return .None }
+    skip_space(d.data, mut at)
+    if !starts_at(d.data, at, b"stream") { return .None }
+    at += 6
+    // To the next line, over what else stands on this one.
+    while at < d.data.len() && d.data[at] != '\n' && d.data[at] != '\r' { at += 1 }
+    if peek(d.data, at) == '\r' { at += 1 }
+    if peek(d.data, at) == '\n' { at += 1 }
+    let length = std.num.max(d.whole(dict, "Length") ?? 0, 0).to_u64()
+    if length <= d.data.len() - at {
+        let end = at + length
+        let next = end
+        skip_space(d.data, mut next)
+        if starts_at(d.data, next, b"endstream") { return .Some(Span { dict: dict.clone(), from: at, to: end }) }
+    }
+    let end = std.bytes.find(d.data, at, d.data.len(), b"endstream")
+    if end == d.data.len() { end = std.bytes.find(d.data, at, d.data.len(), b"endstrea") }
+    if end == d.data.len() { return .None }
+    .Some(Span { dict: dict.clone(), from: at, to: end })
+}
+
+/// `None` for an image. An unknown filter is passed over, as pdf.js does.
+fn Document.unpack(mut d: Document, span: Span) -> Option<Vec<u8>> {
+    let filters: Vec<str> = []
+    match move d.first_of(span.dict, "F", "Filter") {
+        .Name(name) => filters.push(name),
+        .Array(items) => for item in items { if move d.resolve(item) is .Name(name) { filters.push(name) } else { return .None } },
+        _ => {},
+    }
+    let parms = d.first_of(span.dict, "DP", "DecodeParms")
+    let current: Option<Vec<u8>> = .None
+    for i in 0..filters.len() {
+        let own = match parms { .Array(items) => if i < items.len() { d.resolve(items[i]) } else { pdf.object.Object.Null }, _ => parms.clone() }
+        let dict = match move own { .Dictionary(found) => d.resolve_values(found), _ => pdf.object.Dict.new() }
+        let limit = d.unpack_left
+        let next = if current is .Some(input) { apply_filter(filters[i], input, dict, limit) } else { apply_filter(filters[i], d.data[span.from..span.to], dict, limit) }
+        let .Some(bytes) = move next else { return .None }
+        if bytes.len() >= limit { d.exceeded = true }
+        d.unpack_left -= std.num.min(bytes.len(), d.unpack_left)
+        current = .Some(move bytes)
+    }
+    if move current is .Some(bytes) { return .Some(bytes) }
+    .Some(d.data[span.from..span.to].to_vec())
+}
+
+fn Document.first_of(mut d: Document, dict: pdf.object.Dict, short: str, long: str) -> pdf.object.Object {
+    if dict.has(short) { d.get(dict, short) } else { d.get(dict, long) }
+}
+
+fn Document.resolve_values(mut d: Document, dict: pdf.object.Dict) -> pdf.object.Dict {
+    let out = pdf.object.Dict.new()
+    for i in 0..dict.keys.len() { out.set(dict.keys[i], d.resolve(dict.values[i])) }
+    out
+}
+
+fn Document.stream_bytes(mut d: Document, number: u32) -> Option<Vec<u8>> {
+    let .Some(span) = d.stream(number) else { return .None }
+    d.unpack(span)
+}
+
+/// The stream a dictionary points at under `key`, unpacked.
+fn Document.stream_under(mut d: Document, dict: pdf.object.Dict, key: str) -> Option<Vec<u8>> {
+    let .Some(value) = dict.get_view(key) else { return .None }
+    let .Ref { number, .. } = value else { return .None }
+    d.stream_bytes(number)
+}
+
+/// The length of an object stream can stand in another one, and its length in a third: a chain of thousands would use up the stack,
+/// which ends the whole server. No real file has more than two.
+priv const MAX_OPEN_PACKS: u64 = 16
+
+/// An empty pack stands in while it is read, so a pack that is said to stand in itself ends there.
+fn Document.load_pack(mut d: Document, number: u32) {
+    if d.packs.contains(number) { return }
+    d.packs.insert(number, Pack { data: [], starts: Map.new<u32, u64>() })
+    if d.open_packs >= MAX_OPEN_PACKS { d.exceeded = true; return }
+    d.open_packs += 1
+    d.read_pack(number)
+    d.open_packs -= 1
+}
+
+priv fn Document.read_pack(mut d: Document, number: u32) {
+    let .Some(span) = d.stream(number) else { return }
+    let .Some(data) = d.unpack(span) else { return }
+    let count = parameter_of(span.dict, "N")
+    let first = parameter_of(span.dict, "First")
+    if span.dict.get_view("N") is .Some(.Ref { .. }) { count = std.num.max(d.whole(span.dict, "N") ?? 0, 0).to_u64() }
+    if span.dict.get_view("First") is .Some(.Ref { .. }) { first = std.num.max(d.whole(span.dict, "First") ?? 0, 0).to_u64() }
+    let starts = Map.new<u32, u64>()
+    let at: u64 = 0
+    for _ in 0..count {
+        let .Some(object) = take_digits(data, mut at) else { break }
+        let .Some(offset) = take_digits(data, mut at) else { break }
+        if object <= 0xffff_ffff { starts.insert(object.to_u32(), first + offset) }
+    }
+    d.packs.insert(number, Pack { data: move data, starts: move starts })
+}

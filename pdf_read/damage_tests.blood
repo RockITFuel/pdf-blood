@@ -1,0 +1,171 @@
+/// Damaged and hostile files. A trap in this package ends the whole server for everyone, so whatever a file holds, the reader
+/// gives what it can read or refuses.
+namespace pdf.read
+
+/// Every font, function and stream the reader has code for. The font program names `A` for both codes of the text.
+priv fn rich_file(content: str) -> Vec<u8> {
+    let program = "0100040100010101024100010101131d0000002b0f1d0000002e101d00000023110000000201010203 0e0e00002280014101420022>"
+    let map = "begincmap 1 begincodespacerange <00> <FF> endcodespacerange 1 beginbfchar <41> <0041> endbfchar 2 beginbfrange <43> <45> <0043> <46> <47> [<0046> <0047>] endbfrange endcmap"
+    let ink = "{ dup 0.5 gt { 1 exch sub } { 2 mul } ifelse 3 1 roll pop 0 1 index }"
+    file_of([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 100] >>",
+        "<< /Type /Page /Parent 2 0 R /Contents [4 0 R] /Resources << /Font << /F1 5 0 R /F2 8 0 R /F3 10 0 R >> /XObject << /X1 7 0 R >> /ColorSpace << /C1 [/Separation /Spot /DeviceCMYK 13 0 R] /C2 [/Indexed /DeviceRGB 1 <000000FFFFFF>] /C3 [/Separation /Spot /DeviceRGB 14 0 R] /C4 [/Separation /Spot /DeviceGray 15 0 R] >> >> >>",
+        "<< /Length ${content.len()} >>\nstream\n$content\nendstream",
+        "<< /Type /Font /Subtype /TrueType /BaseFont /Arial /FirstChar 65 /Widths [600 610 620] /ToUnicode 6 0 R /Encoding << /BaseEncoding /WinAnsiEncoding /Differences [65 /A /eacute 200 /Euro] >> >>",
+        "<< /Length ${map.len()} >>\nstream\n$map\nendstream",
+        "<< /Type /XObject /Subtype /Form /Matrix [1 0 0 1 0 0] /Resources << /XObject << /X1 7 0 R >> >> /Length 21 >>\nstream\n0 0 5 5 re f /X1 Do  \nendstream",
+        "<< /Type /Font /Subtype /Type0 /BaseFont /X /Encoding /Identity-V /DescendantFonts [9 0 R] /ToUnicode 6 0 R >>",
+        "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /X /DW 500 /W [1 [500 600] 5 9 700] /DW2 [880 -1000] /W2 [1 [2 3 4]] >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Own /FontDescriptor 11 0 R >>",
+        "<< /Type /FontDescriptor /FontName /Own /Flags 32 /FontFile3 12 0 R >>",
+        "<< /Filter /ASCIIHexDecode /Length ${program.len()} >>\nstream\n$program\nendstream",
+        "<< /FunctionType 4 /Domain [0 1] /Range [0 1 0 1 0 1 0 1] /Length ${ink.len()} >>\nstream\n$ink\nendstream",
+        "<< /FunctionType 0 /Domain [0 1] /Range [0 1 0 1 0 1] /Size [2] /BitsPerSample 8 /Length 6 >>\nstream\nabcdef\nendstream",
+        "<< /FunctionType 3 /Domain [0 1] /Bounds [0.5] /Encode [0 1 1 0] /Functions [<< /FunctionType 2 /N 1.5 >> << /FunctionType 2 /N 1 >>] >>",
+    ])
+}
+
+priv const RICH_CONTENT: str = "q 1 0 0 1 10 20 cm 0.5 w [3 2] 1 d BT /F1 12 Tf 20 50 Td [(A) -120 (B)] TJ /F2 9 Tf <00410042> Tj /F3 9 Tf (AB) Tj ET /C1 cs 0.4 scn 0 0 m 9 9 l S /C2 cs 1 scn /C3 cs 0.4 scn /C4 cs 0.7 scn 1 1 5 5 re f /X1 Do BI /W 2 /H 2 /BPC 8 /CS /G ID abcd EI Q"
+
+/// Read to its end or refused; a trap ends the test.
+priv fn read_all(move data: Vec<u8>) -> bool {
+    let d = match try open(move data) { .Ok(found) => move found, .Err(_) => return false }
+    let is_read = false
+    for page in 0u64..3 {
+        let _ = try d.text(page)
+        if (try d.drawing(page)) is .Ok(_) { is_read = true }
+    }
+    is_read
+}
+
+test "the file that is damaged below is whole" {
+    let d = open(rich_file(RICH_CONTENT))?
+    let texts = [item.text.clone() for item in d.text(0)?]
+    // Only the font's own program says that its second code is an `A` as well.
+    assert texts.contains("AA")
+    assert !d.repaired
+}
+
+/// Numbers at the ends of what a type holds: lengths, offsets and counts are what a reader trusts.
+priv const EXTREMES: [str; 14] = [
+    "0", "-1", "255", "256", "65535", "65536", "2147483648", "4294967295", "4294967296", "9223372036854775807", "9223372036854775808",
+    "18446744073709551615", "-9223372036854775808", "999999999999999999999999",
+]
+
+priv fn next_random(mut state: u64, below: u64) -> u64 {
+    state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (state >> 33) % std.num.max(below, 1)
+}
+
+/// The number at or behind `from` becomes `text`.
+priv fn with_number(data: [u8], from: u64, text: str) -> Vec<u8> {
+    let at = from
+    while at < data.len() && !is_digit(data[at]) { at += 1 }
+    let end = at
+    while end < data.len() && is_digit(data[end]) { end += 1 }
+    let out = data[0..at].to_vec()
+    out.append_copy(std.bytes.of_str(text))
+    out.append_copy(data[end..].to_vec())
+    out
+}
+
+priv fn damaged(data: [u8], mut state: u64) -> Vec<u8> {
+    let at = next_random(mut state, data.len())
+    let end = std.num.min(at + 1 + next_random(mut state, 40), data.len())
+    match next_random(mut state, 6) {
+        0 => { let out = data[0..at].to_vec(); out.append_copy(data[end..].to_vec()); out },
+        1 => { let out = data[0..end].to_vec(); out.append_copy(data[at..].to_vec()); out },
+        2 => { let out = data.to_vec(); for i in at..end { out[i] = next_random(mut state, 256).to_u8() }; out },
+        _ => with_number(data, at, EXTREMES[next_random(mut state, EXTREMES.len())]),
+    }
+}
+
+test "damaged files are read or refused" (seed: u64) {
+    let whole = rich_file(RICH_CONTENT)
+    let state = seed.wrapping_mul(7919).wrapping_add(1)
+    let read: u64 = 0
+    for _ in 0..200 {
+        let data = whole.clone()
+        for _ in 0..1 + next_random(mut state, 4) { data = damaged(data, mut state) }
+        if read_all(move data) { read += 1 }
+    }
+    // Files that are all refused at the door would say nothing about what is behind it.
+    assert read > 50
+}
+
+test "every number of a file at the end of its type" {
+    let whole = rich_file(RICH_CONTENT)
+    let at: u64 = 0
+    let read: u64 = 0
+    while at < whole.len() {
+        if !is_digit(whole[at]) { at += 1; continue }
+        for text in ["-1", "4294967295", "9223372036854775807", "18446744073709551615"] { if read_all(with_number(whole, at, text)) { read += 1 } }
+        while at < whole.len() && is_digit(whole[at]) { at += 1 }
+    }
+    assert read > 200
+}
+
+test "a glyph name far beyond the last code is left out" {
+    for first in ["9223372036854775807", "18446744073709551615", "-9223372036854775808"] {
+        let d = open(file_of([
+            "<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 100] >>",
+            "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+            "<< /Length 32 >>\nstream\nBT /F1 10 Tf 20 50 Td (AB) Tj ET\nendstream",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /Differences [$first /X /Y 66 /Z] >> >>",
+        ]))?
+        assert d.text(0)?[0].text == "AZ"
+    }
+}
+
+test "object streams that each need the next one are refused" {
+    let objects: Vec<str> = ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [] /Count 0 >>"]
+    let d = open(file_of(objects))?
+    // Pack `n` has its length in pack `n + 1`; so many calls inside one another would use up the stack.
+    let chain = std.bytes.Bytes.new()
+    let count: u32 = 50_000
+    for n in 0..count {
+        let number = n + 10
+        d.claim(number.to_u64(), .At { offset: d.data.len() + chain.len(), generation: 0 })
+        d.claim((number + 100_000).to_u64(), .Packed { stream: number })
+        chain.push_str("$number 0 obj\n<< /N 1 /First 8 /Length ${number + 100_001} 0 R >>\nstream\n${number + 100_000} 0 5\nendstream\nendobj\n")
+    }
+    d.data.append_copy(chain.into_vec())
+    let _ = d.object(100_010)
+    assert d.exceeded
+}
+
+test "a tree of functions that is small in the file and huge in memory is refused" {
+    // Five objects that each name the next one forty times: 40^4 functions.
+    let forty: Vec<str> = []
+    for next in 6u64..10 {
+        let items: str = ""
+        for _ in 0..40 { items.push("$next 0 R ") }
+        forty.push("[$items]")
+    }
+    let d = open(file_of([
+        "<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /ColorSpace << /C [/Separation /S /DeviceRGB 5 0 R] >> >> >>",
+        "<< /Length 12 >>\nstream\n/C cs 1 scn \nendstream", forty[0].clone(), forty[1].clone(), forty[2].clone(), forty[3].clone(), "<< /FunctionType 2 /N 1 >>",
+    ]))?
+    assert (try d.drawing(0)).err() == Option<Error>.Some(.TooLarge)
+}
+
+test "a page that names one part very often is refused" {
+    let items: str = ""
+    for _ in 0..1_000 { items.push("4 0 R ") }
+    let data = file_of([
+        "<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>", "<< /Type /Page /Parent 2 0 R /Contents [$items] >>",
+        "<< /Length 12 >>\nstream\n0 0 m 1 1 l \nendstream",
+    ])
+    let d = open(move data, Limits { max_unpacked_bytes: 5_000 })?
+    assert (try d.drawing(0)).err() == Option<Error>.Some(.TooLarge)
+}
+
+test "a range of codes that each stand for a very long text is left out" {
+    let long: str = ""
+    for _ in 0..600 { long.push("41") }
+    let map = "1 beginbfrange <0000> <FFFF> <$long> endbfrange 1 beginbfrange <0041> <0042> <0061> endbfrange"
+    let found = parse_meaning(map)
+    assert found.len() == 2
+}

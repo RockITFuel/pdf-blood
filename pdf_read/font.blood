@@ -1,0 +1,243 @@
+/// A font as far as text needs it: which bytes make a code, what the code means and how wide it is. As `translateFont` and
+/// `Font.charsToGlyphs` in pdf.js.
+namespace pdf.read
+
+struct Font {
+    /// It cannot be read, and its text is left out.
+    broken: bool
+    vertical: bool
+    /// From glyph units to text units, along and across: 0.001 but for a font drawn by operators (Type3).
+    scale: f64
+    type3_height: Option<f64>
+    cmap: Option<CMap>
+    meaning: Meaning
+    widths: Map<u32, f64>
+    default_width: f64
+    vertical_widths: Map<u32, f64>
+    default_vertical_width: f64
+    /// For a font that is not in the file, codes without a glyph are spaces.
+    empty: Vec<u32>
+    glyphs: Vec<Glyph>
+    glyph_of: Map<u32, u64>
+}
+
+struct Glyph { text: str, category: Category, width: f64, vertical_width: f64 }
+
+fn Font.broken() -> Font { Font { broken: true, ..Font.new() } }
+
+fn Font.new() -> Font {
+    Font {
+        broken: false, vertical: false, scale: 0.001, type3_height: .None, cmap: .None, meaning: Meaning { texts: Map.new<u32, str>(), identity: .None },
+        widths: Map.new<u32, f64>(), default_width: 0.0, vertical_widths: Map.new<u32, f64>(), default_vertical_width: -1000.0, empty: [],
+        glyphs: [], glyph_of: Map.new<u32, u64>(),
+    }
+}
+
+/// The place of the glyph of a code in `glyphs`.
+fn Font.glyph(mut f: Font, code: u32) -> u64 {
+    if f.glyph_of.get_view(code) is .Some(known) { return known.to_owned() }
+    let place = if f.cmap is .Some(map) { map.glyph(code) } else { code }
+    let width = f.default_width
+    if f.widths.get_view(place) is .Some(own) { width = own.to_owned() }
+    let vertical_width = f.default_vertical_width
+    if f.vertical_widths.get_view(place) is .Some(own) { vertical_width = own.to_owned() }
+    let text = ""
+    if f.meaning.texts.get_view(code) is .Some(found) { text = found.to_owned() }
+    if text.is_empty() {
+        text = character(code & 0xffff)
+        if f.empty.contains(code) {
+            text = " "
+            if width == 0.0 { width = f.space_width() }
+        }
+    }
+    let at = f.glyphs.len()
+    f.glyphs.push(Glyph { category: category(text), text, width, vertical_width })
+    f.glyph_of.insert(code, at)
+    at
+}
+
+/// Of a space, or else of a minus, a one or an i.
+priv fn Font.space_width(f: Font) -> f64 {
+    for code in [32u32, 0x2212, '1', 'i', 'I'] { if f.widths.get_view(code) is .Some(width) { if width.to_owned() != 0.0 { return width.to_owned() } } }
+    f.default_width
+}
+
+/// Reads the font with this number, once.
+fn Document.load_font(mut d: Document, font: u32) {
+    let i = font.to_u64()
+    if d.resources.fonts[i].loaded { return }
+    d.resources.fonts[i].loaded = true
+    let dict = d.resources.fonts[i].dict.clone()
+    let kind = d.name(dict, "Subtype") ?? ""
+    let read: Option<Font> = if kind == "Type0" { d.composite_font(dict) } else { .Some(d.simple_font(dict, kind)) }
+    if move read is .Some(found) { d.resources.fonts[i].font = found }
+}
+
+priv fn Document.meaning_of(mut d: Document, dict: pdf.object.Dict, outer: pdf.object.Dict) -> Option<Meaning> {
+    let from = if dict.has("ToUnicode") { dict.clone() } else { outer.clone() }
+    if d.get(from, "ToUnicode") is .Name(name) { if name.starts_with("Identity-") { return .Some(Meaning { texts: Map.new<u32, str>(), identity: .Some((0, 0xffff)) }) } }
+    let .Some(data) = d.stream_under(from, "ToUnicode") else { return .None }
+    let texts = parse_meaning(data)
+    if texts.len() == 0 { .None } else { .Some(Meaning { texts, identity: .None }) }
+}
+
+priv const SYMBOLIC: i64 = 4
+priv const NONSYMBOLIC: i64 = 32
+
+/// Beyond every code, and with room to count on for as many names as a file can hold.
+priv const MAX_CODE: f64 = 1.0e15
+
+/// A font with one byte per code.
+priv fn Document.simple_font(mut d: Document, dict: pdf.object.Dict, kind: str) -> Font {
+    let font = Font.new()
+    let descriptor = d.dict(dict, "FontDescriptor") ?? pdf.object.Dict.new()
+    let described = d.dict(dict, "FontDescriptor").is_some()
+    let name = d.shown_name(dict, kind)
+    let base_font = d.name(dict, "BaseFont") ?? ""
+    let program: Vec<u8> = []
+    for key in ["FontFile", "FontFile2", "FontFile3"] { if program.is_empty() { program = d.stream_under(descriptor, key) ?? [] } }
+    let embedded = !program.is_empty()
+    let first = d.whole(dict, "FirstChar") ?? 0
+
+    // The glyph names: an encoding, and the differences from it.
+    let symbol_font = name == "Dingbats" || name == "Symbol" || name == "ZapfDingbats" || name == "Wingdings" || name == "Wingdings-Bold" || name == "Wingdings-Regular"
+    let differences: Map<u32, str> = Map.new<u32, str>()
+    let base: Option<pdf.object.Encoding> = .None
+    match move d.get(dict, "Encoding") {
+        .Name(encoding) => base = encoding_named(encoding),
+        .Dictionary(encoding) => {
+            base = encoding_named(d.name(encoding, "BaseEncoding") ?? "")
+            let code: i64 = 0
+            for item in d.array(encoding, "Differences") ?? [] {
+                match move d.resolve(item) {
+                    // Held far from the end of an `i64`: the file chooses this number, and each name counts on from it.
+                    .Number(value) => code = clamp(value, -MAX_CODE, MAX_CODE).to_i64(),
+                    .Name(glyph) => {
+                        if code >= 0 && code < 256 { differences.insert(code.to_u32(), glyph) }
+                        code += 1
+                    },
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    if symbol_font && !embedded { base = .None }
+    let flags = if described { d.whole(descriptor, "Flags") ?? 0 } else if symbol_font { SYMBOLIC } else { NONSYMBOLIC }
+    let encoding = base ?? default_encoding(name, kind, flags, embedded, symbol_font, differences.len() > 0)
+    let names = [if differences.get_view(code.to_u32()) is .Some(glyph) { glyph.to_owned() } else { encoding.glyph(code) } for code in 0u64..256]
+
+    // What the codes mean: as the file says, else by the glyph names, else as the font program names them.
+    let named = [if glyph == ".notdef" { "" } else { glyph.clone() } for glyph in names]
+    let has_encoding = base.is_some() || differences.len() > 0
+    if move d.meaning_of(dict, dict) is .Some(meaning) {
+        font.meaning = meaning
+        if embedded && has_encoding && font.meaning.identity.is_none() {
+            let more = named_meaning(named, base)
+            for code in 0u32..256 { if !font.meaning.texts.contains(code) { if more.get_view(code) is .Some(text) { font.meaning.texts.insert(code, text.to_owned()) } } }
+        }
+    } else {
+        font.meaning.texts = named_meaning(named, base)
+        if embedded && base.is_none() && kind != "Type3" {
+            let own = program_encoding(program)
+            if own.is_empty() && !has_encoding && flags & SYMBOLIC != 0 && encoding != .WinAnsi && has_only_windows_names(program) { own = [pdf.object.Encoding.WinAnsi.glyph(code) for code in 0u64..256] }
+            for code in 0..own.len() {
+                if own[code].is_empty() || differences.contains(code.to_u32()) { continue }
+                if glyph_character(own[code]) is .Some(found) { font.meaning.texts.insert(code.to_u32(), character(found)) }
+            }
+        }
+    }
+
+    // How wide they are: as the file says, else as the standard font it looks like.
+    let stand_in_font = pdf.object.stand_in(if described { base_font } else { name })
+    if d.array(dict, "Widths") is .Some(widths) {
+        for i in 0..widths.len() { if d.resolve(widths[i]).as_number() is .Some(width) { font.widths.insert((first + i.to_i64()).to_u32(), width) } }
+        font.default_width = if described { d.number(descriptor, "MissingWidth") ?? 0.0 } else if stand_in_font == 0 && kind != "Type3" { 600.0 } else { 0.0 }
+    } else if kind != "Type3" {
+        for code in 0u64..256 {
+            let width = pdf.object.standard_width(stand_in_font, names[code])
+            if width.is_none() && differences.contains(code.to_u32()) { width = pdf.object.standard_width(stand_in_font, encoding.glyph(code)) }
+            if width is .Some(found) { font.widths.insert(code.to_u32(), found) }
+        }
+        if stand_in_font == 0 { font.default_width = 600.0 }
+    }
+    if !embedded && kind == "Type1" { for code in 0u64..256 { if names[code].is_empty() { font.empty.push(code.to_u32()) } } }
+    if kind == "Type3" {
+        let matrix = d.numbers(dict, "FontMatrix", 6) ?? [0.001, 0.0, 0.0, 0.001, 0.0, 0.0]
+        font.scale = matrix[0]
+        let shape = d.numbers(dict, "FontBBox", 4) ?? [0.0, 0.0, 0.0, 0.0]
+        let height = (shape[3] - shape[1]).abs()
+        if height > 0.0 && matrix[0] != 0.001 { font.type3_height = .Some(height * matrix[3]) }
+    }
+    font
+}
+
+priv fn encoding_named(name: str) -> Option<pdf.object.Encoding> {
+    match name { "WinAnsiEncoding" => .Some(.WinAnsi), "MacRomanEncoding" => .Some(.MacRoman), "MacExpertEncoding" => .Some(.MacExpert), _ => .None }
+}
+
+/// For a font that names no encoding.
+priv fn default_encoding(name: str, kind: str, flags: i64, embedded: bool, symbol_font: bool, differs: bool) -> pdf.object.Encoding {
+    let symbolic = flags & SYMBOLIC != 0 && !(kind == "TrueType" && flags & NONSYMBOLIC != 0 && differs)
+    if symbolic || symbol_font {
+        let plain = std.text.lower(name)
+        if !embedded {
+            if plain.contains("symbol") { return .Symbol }
+            if plain.contains("dingbats") { return .Dingbats }
+            if plain.contains("wingdings") { return .WinAnsi }
+        }
+        return .MacRoman
+    }
+    if kind == "TrueType" && flags & NONSYMBOLIC == 0 { .WinAnsi } else { .Standard }
+}
+
+/// A font with a map from bytes to glyphs, of up to four bytes per code. `None` when its map is one of the many for Chinese,
+/// Japanese and Korean that a reader has to bring itself.
+priv fn Document.composite_font(mut d: Document, outer: pdf.object.Dict) -> Option<Font> {
+    let .Some(dict) = d.descendant(outer) else { return .None }
+    let font = Font.new()
+    let cmap: Option<CMap> = match move d.get(outer, "Encoding") {
+        .Name(name) => if name == "Identity-H" || name == "Identity-V" { .Some(CMap.identity(name == "Identity-V")) } else { .None },
+        _ => if d.stream_under(outer, "Encoding") is .Some(data) { parse_cmap(data) } else { .None },
+    }
+    let .Some(map) = move cmap else { return .None }
+    font.vertical = map.vertical
+    font.cmap = .Some(move map)
+    if move d.meaning_of(dict, outer) is .Some(meaning) { font.meaning = meaning } else {
+        if d.dict(dict, "CIDSystemInfo") is .Some(system) {
+            let ordering = d.font_text(system, "Ordering")
+            if d.font_text(system, "Registry") == "Adobe" && (ordering == "GB1" || ordering == "CNS1" || ordering == "Japan1" || ordering == "Korea1") { return .None }
+        }
+    }
+    font.default_width = (d.number(dict, "DW") ?? 1000.0).ceil()
+    let widths = d.array(dict, "W") ?? []
+    d.each_width(widths, 1, mut font.widths)
+    if font.vertical {
+        if d.numbers(dict, "DW2", 2) is .Some(usual) { font.default_vertical_width = usual[1] }
+        let heights = d.array(dict, "W2") ?? []
+        d.each_width(heights, 3, mut font.vertical_widths)
+    }
+    .Some(font)
+}
+
+/// `first [w w w]` and `first last w`, where each `w` is `size` numbers of which the first counts.
+priv fn Document.each_width(mut d: Document, items: [pdf.object.Object], size: u64, mut out: Map<u32, f64>) {
+    let i: u64 = 0
+    while i + 1 < items.len() {
+        let .Some(first) = d.resolve(items[i]).as_whole() else { return }
+        match move d.resolve(items[i + 1]) {
+            .Array(list) => {
+                for k in 0..list.len() / size { if d.resolve(list[k * size]).as_number() is .Some(width) { out.insert((first + k.to_i64()).to_u32(), width) } }
+                i += 2
+            },
+            .Number(last) => {
+                if i + 2 >= items.len() { return }
+                if d.resolve(items[i + 2]).as_number() is .Some(width) {
+                    if first >= 0 && last <= 65_535.0 { for code in first.to_u32()..std.f64.max(last + 1.0, 0.0).to_u32() { out.insert(code, width) } }
+                }
+                i += 2 + size
+            },
+            _ => return,
+        }
+    }
+}

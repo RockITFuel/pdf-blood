@@ -1,0 +1,277 @@
+/// PDF functions, for the colours that name an ink: sampled (0), a power (2), pieces in a row (3), a small program (4).
+namespace pdf.read
+
+enum Function {
+    Sampled { domain: Vec<f64>, range: Vec<f64>, size: Vec<u64>, encode: Vec<f64>, decode: Vec<f64>, bits: u64, data: Vec<u8> }
+    Power { from: Vec<f64>, to: Vec<f64>, exponent: f64 }
+    Pieces { domain: Vec<f64>, bounds: Vec<f64>, encode: Vec<f64>, parts: Vec<Function> }
+    Program { range: Vec<f64>, steps: Vec<Instruction> }
+    /// One function per output.
+    Each(Vec<Function>)
+}
+
+priv const MAX_INPUTS: u64 = 8
+priv const MAX_STACK: u64 = 100
+
+/// Of one document. A few lists that each name the next one many times are small in the file and more than memory holds.
+priv const MAX_FUNCTIONS: u64 = 10_000
+
+@derive(Copy)
+enum Instruction {
+    Push(f64)
+    /// To `to` when the top of the stack is false.
+    Unless { to: u64 }
+    Jump { to: u64 }
+    Do(Calculation)
+}
+
+@derive(Copy, Eq)
+enum Calculation {
+    Abs, Add, And, Atan, Bitshift, Ceiling, Copy, Cos, Integer, Real, Div, Dup, Eq, Exch, Exp, Floor, Ge, Gt, Idiv, Index, Le, Ln, Log, Lt,
+    Mod, Mul, Ne, Neg, Not, Or, Pop, Roll, Round, Sin, Sqrt, Sub, Truncate, Xor
+}
+
+fn Document.function(mut d: Document, value: pdf.object.Object, depth: u64 = 0) -> Option<Function> {
+    if depth > 8 { return .None }
+    d.functions += 1
+    if d.functions > MAX_FUNCTIONS { d.exceeded = true; return .None }
+    let data: Vec<u8> = []
+    if value is .Ref { number, .. } { data = d.stream_bytes(number) ?? [] }
+    match move d.resolve(value) {
+        .Array(items) => {
+            let parts: Vec<Function> = []
+            for item in items { if move d.function(item, depth + 1) is .Some(part) { parts.push(part) } else { return .None } }
+            .Some(.Each(parts))
+        },
+        .Dictionary(dict) => match d.whole(dict, "FunctionType") ?? -1 {
+            0 => d.sampled(dict, move data),
+            2 => {
+                let from = d.list(dict, "C0") ?? [0.0]
+                let to = d.list(dict, "C1") ?? [1.0]
+                if from.len() != to.len() { return .None }
+                .Some(.Power { from, to, exponent: d.number(dict, "N") ?? 1.0 })
+            },
+            3 => d.pieces(dict, depth),
+            4 => {
+                let .Some(range) = d.list(dict, "Range") else { return .None }
+                let steps: Vec<Instruction> = []
+                let at: u64 = 0
+                if !take_word(data, mut at, b"{") || !program(data, mut at, mut steps, 0) { return .None }
+                .Some(.Program { range, steps })
+            },
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn Document.list(mut d: Document, dict: pdf.object.Dict, key: str) -> Option<Vec<f64>> {
+    let .Some(items) = d.array(dict, key) else { return .None }
+    let out: Vec<f64> = []
+    for item in items { if d.resolve(item).as_number() is .Some(value) { out.push(value) } else { return .None } }
+    .Some(out)
+}
+
+priv fn Document.sampled(mut d: Document, dict: pdf.object.Dict, move data: Vec<u8>) -> Option<Function> {
+    let .Some(domain) = d.list(dict, "Domain") else { return .None }
+    let .Some(range) = d.list(dict, "Range") else { return .None }
+    let size = [std.num.max(value, 1.0).to_u64() for value in d.list(dict, "Size") ?? []]
+    let inputs = domain.len() / 2
+    let bits = std.num.max(d.whole(dict, "BitsPerSample") ?? 0, 0).to_u64()
+    if inputs == 0 || inputs > MAX_INPUTS || size.len() < inputs || bits == 0 || bits > 32 { return .None }
+    let encode = d.list(dict, "Encode") ?? []
+    if encode.len() < inputs * 2 {
+        encode = []
+        for count in size { encode.push(0.0); encode.push(count.to_f64() - 1.0) }
+    }
+    let decode = d.list(dict, "Decode") ?? range.clone()
+    if decode.len() < range.len() { return .None }
+    .Some(.Sampled { domain, range, size, encode, decode, bits, data })
+}
+
+priv fn Document.pieces(mut d: Document, dict: pdf.object.Dict, depth: u64) -> Option<Function> {
+    let .Some(domain) = d.list(dict, "Domain") else { return .None }
+    let .Some(items) = d.array(dict, "Functions") else { return .None }
+    let bounds = d.list(dict, "Bounds") ?? []
+    let encode = d.list(dict, "Encode") ?? []
+    let parts: Vec<Function> = []
+    for item in items { if move d.function(item, depth + 1) is .Some(part) { parts.push(part) } else { return .None } }
+    if domain.len() != 2 || parts.is_empty() || bounds.len() + 1 != parts.len() || encode.len() < parts.len() * 2 { return .None }
+    .Some(.Pieces { domain, bounds, encode, parts })
+}
+
+priv fn calculation(word: str) -> Option<Calculation> {
+    .Some(match word {
+        "abs" => .Abs, "add" => .Add, "and" => .And, "atan" => .Atan, "bitshift" => .Bitshift, "ceiling" => .Ceiling, "copy" => .Copy,
+        "cos" => .Cos, "cvi" => .Integer, "cvr" => .Real, "div" => .Div, "dup" => .Dup, "eq" => .Eq, "exch" => .Exch, "exp" => .Exp,
+        "floor" => .Floor, "ge" => .Ge, "gt" => .Gt, "idiv" => .Idiv, "index" => .Index, "le" => .Le, "ln" => .Ln, "log" => .Log,
+        "lt" => .Lt, "mod" => .Mod, "mul" => .Mul, "ne" => .Ne, "neg" => .Neg, "not" => .Not, "or" => .Or, "pop" => .Pop, "roll" => .Roll,
+        "round" => .Round, "sin" => .Sin, "sqrt" => .Sqrt, "sub" => .Sub, "truncate" => .Truncate, "xor" => .Xor,
+        _ => return .None,
+    })
+}
+
+/// From behind a `{` to behind its `}`. A block becomes a jump over it, so running it needs no nesting.
+priv fn program(data: [u8], mut at: u64, mut steps: Vec<Instruction>, depth: u64) -> bool {
+    if depth > 32 { return false }
+    loop {
+        if take_word(data, mut at, b"}") { return true }
+        if take_word(data, mut at, b"{") {
+            let branch = steps.len()
+            steps.push(.Unless { to: 0 })
+            if !program(data, mut at, mut steps, depth + 1) { return false }
+            if take_word(data, mut at, b"{") {
+                let over = steps.len()
+                steps.push(.Jump { to: 0 })
+                steps[branch] = .Unless { to: steps.len() }
+                if !program(data, mut at, mut steps, depth + 1) || !take_word(data, mut at, b"ifelse") { return false }
+                steps[over] = .Jump { to: steps.len() }
+            } else {
+                if !take_word(data, mut at, b"if") { return false }
+                steps[branch] = .Unless { to: steps.len() }
+            }
+            continue
+        }
+        let token = next_token(data, mut at) catch { BadSyntax {} => return false }
+        match token {
+            .Number(value) => steps.push(.Push(value)),
+            .Word { from, to } => {
+                let word = std.text.from_utf8_lossy(data[from..to])
+                if word == "true" { steps.push(.Push(1.0)) } else if word == "false" { steps.push(.Push(0.0)) }
+                else if calculation(word) is .Some(found) { steps.push(.Do(found)) } else { return false }
+            },
+            _ => return false,
+        }
+    }
+}
+
+priv fn clamp(x: f64, low: f64, high: f64) -> f64 { std.f64.min(std.f64.max(x, low), high) }
+
+priv fn between(x: f64, from: f64, to: f64, low: f64, high: f64) -> f64 { if from == to { low } else { low + (x - from) * ((high - low) / (to - from)) } }
+
+fn Function.apply(f: Function, input: [f64]) -> Vec<f64> {
+    match f {
+        .Each(parts) => {
+            let out: Vec<f64> = []
+            for part in parts { for value in part.apply(input) { out.push(value) } }
+            out
+        },
+        .Power { from, to, exponent } => {
+            let x = if input.is_empty() { 0.0 } else if exponent == 1.0 { input[0] } else { input[0].pow(exponent) }
+            [from[i] + x * (to[i] - from[i]) for i in 0..from.len()]
+        },
+        .Pieces { domain, bounds, encode, parts } => {
+            let x = clamp(if input.is_empty() { 0.0 } else { input[0] }, domain[0], domain[1])
+            let i: u64 = 0
+            while i < bounds.len() && x >= bounds[i] { i += 1 }
+            let low = if i > 0 { bounds[i - 1] } else { domain[0] }
+            let high = if i < bounds.len() { bounds[i] } else { domain[1] }
+            parts[i].apply([between(x, low, high, encode[i * 2], encode[i * 2 + 1])])
+        },
+        .Sampled { domain, range, size, encode, decode, bits, data } => {
+            let outputs = range.len() / 2
+            let corners: Vec<(u64, f64)> = [(0, 1.0)]
+            let step = outputs
+            for i in 0..domain.len() / 2 {
+                let x = clamp(if i < input.len() { input[i] } else { 0.0 }, domain[i * 2], domain[i * 2 + 1])
+                let e = clamp(between(x, domain[i * 2], domain[i * 2 + 1], encode[i * 2], encode[i * 2 + 1]), 0.0, size[i].to_f64() - 1.0)
+                let whole = e.floor()
+                let count = corners.len()
+                for c in 0..count {
+                    let (place, weight) = corners[c]
+                    let start = place.wrapping_add(whole.to_u64().wrapping_mul(step))
+                    if e != whole { corners.push((start.wrapping_add(step), weight * (e - whole))) }
+                    corners[c] = (start, weight * (whole + 1.0 - e))
+                }
+                step = step.wrapping_mul(size[i])
+            }
+            let top = ((1u64 << bits) - 1).to_f64()
+            let out: Vec<f64> = []
+            for j in 0..outputs {
+                let sum: f64 = 0.0
+                for (place, weight) in corners { sum += sample(data, place.wrapping_add(j), bits) / top * weight }
+                out.push(clamp(decode[j * 2] + sum * (decode[j * 2 + 1] - decode[j * 2]), range[j * 2], range[j * 2 + 1]))
+            }
+            out
+        },
+        .Program { range, steps } => {
+            let stack = input.to_vec()
+            run_program(steps, mut stack)
+            let outputs = range.len() / 2
+            // The top of the stack is the last output. A program that leaves too few misses the first ones.
+            [clamp(if j + stack.len() >= outputs { stack[j + stack.len() - outputs] } else { 0.0 }, range[j * 2], range[j * 2 + 1]) for j in 0..outputs]
+        },
+    }
+}
+
+priv fn sample(data: [u8], index: u64, bits: u64) -> f64 {
+    if index > data.len() * 8 { return 0.0 }
+    let value: u64 = 0
+    for i in index * bits..(index + 1) * bits {
+        let bit = if i / 8 < data.len() { (data[i / 8] >> (7 - i % 8).to_u8()) & 1 } else { 0 }
+        value = value * 2 + bit.to_u64()
+    }
+    value.to_f64()
+}
+
+/// A jump only goes forward, so it always ends. An empty stack gives zeros.
+priv fn run_program(steps: [Instruction], mut stack: Vec<f64>) {
+    let at: u64 = 0
+    while at < steps.len() {
+        at += 1
+        match steps[at - 1] {
+            .Push(value) => if stack.len() < MAX_STACK { stack.push(value) },
+            .Jump { to } => at = to,
+            .Unless { to } => if (stack.pop() ?? 0.0) == 0.0 { at = to },
+            .Do(what) => calculate(what, mut stack),
+        }
+    }
+}
+
+priv fn truth(b: bool) -> f64 { if b { 1.0 } else { 0.0 } }
+
+priv fn calculate(what: Calculation, mut stack: Vec<f64>) {
+    let degrees: f64 = 57.29577951308232
+    let b = stack.pop() ?? 0.0
+    let one: Option<f64> = match what {
+        .Abs => .Some(b.abs()), .Ceiling => .Some(b.ceil()), .Cos => .Some((b / degrees).cos()), .Integer | .Truncate => .Some(b.trunc()), .Real => .Some(b),
+        .Floor => .Some(b.floor()), .Ln => .Some(b.ln()), .Log => .Some(b.log10()), .Neg => .Some(-b), .Round => .Some((b + 0.5).floor()),
+        .Sin => .Some((b / degrees).sin()), .Sqrt => .Some(b.sqrt()), .Not => .Some(if b == 0.0 || b == 1.0 { 1.0 - b } else { -b - 1.0 }),
+        _ => .None,
+    }
+    if one is .Some(value) { stack.push(value); return }
+    match what {
+        .Pop => return,
+        .Dup => { stack.push(b); if stack.len() < MAX_STACK { stack.push(b) }; return },
+        .Index => { let n = b.to_u64(); stack.push(if n < stack.len() { stack[stack.len() - 1 - n] } else { 0.0 }); return },
+        .Copy => {
+            let n = std.num.min(b.to_u64(), stack.len())
+            if stack.len() + n <= MAX_STACK { for _ in 0..n { stack.push(stack[stack.len() - n]) } }
+            return
+        },
+        _ => {},
+    }
+    let a = stack.pop() ?? 0.0
+    stack.push(match what {
+        .Add => a + b, .Sub => a - b, .Mul => a * b, .Div => a / b,
+        .Idiv => if b == 0.0 { 0.0 } else { (a / b).trunc() },
+        .Mod => if b == 0.0 { 0.0 } else { a - (a / b).trunc() * b },
+        .Exp => a.pow(b),
+        .Atan => (a.atan2(b) * degrees).rem_euclid(360.0),
+        .Eq => truth(a == b), .Ne => truth(a != b), .Lt => truth(a < b), .Le => truth(a <= b), .Gt => truth(a > b), .Ge => truth(a >= b),
+        .And => (a.to_i64() & b.to_i64()).to_f64(), .Or => (a.to_i64() | b.to_i64()).to_f64(), .Xor => (a.to_i64() ^ b.to_i64()).to_f64(),
+        .Bitshift => if b.abs() > 31.0 { 0.0 } else if b >= 0.0 { a.to_i64().wrapping_mul(1i64 << b.to_i64()).to_f64() } else { (a.to_i64() >> (-b).to_i64()).to_f64() },
+        .Exch => { stack.push(b); a },
+        .Roll => {
+            let n = a.to_u64()
+            if n > 0 && n <= stack.len() {
+                let from = stack.len() - n
+                let turn = clamp(b, -1.0e9, 1.0e9).rem_euclid(n.to_f64()).to_u64()
+                let old = stack[from..].to_vec()
+                for i in 0..n { stack[from + (i + turn) % n] = old[i] }
+            }
+            return
+        },
+        _ => 0.0,
+    })
+}

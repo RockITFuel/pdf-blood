@@ -1,0 +1,117 @@
+/// What an operator draws by name: forms, graphics states, images of one pixel, and the looks of annotations.
+namespace pdf.read
+
+fn Document.scan_object(mut d: Document, mut s: Scan, scope: u32, name: str, state: State, depth: u64) {
+    match d.object_named(scope, name) {
+        .Nothing => {},
+        .Form(form) => d.scan_form(mut s, form, scope, state, depth),
+        .Pixel { object, solid, masked } => {
+            // The picture gets a name, announced as a font is; one that is all paint needs none.
+            if !solid { s.announce(object | 0x8000_0000) }
+            // For one with a mask pdf.js switches the mask of the page off, and back on after it.
+            if masked { s.emit(); s.out.save(); s.emit() }
+            s.emit()
+            if masked { s.emit(true); s.out.restore() }
+        },
+    }
+}
+
+fn Document.scan_form(mut d: Document, mut s: Scan, form: u32, scope: u32, state: State, depth: u64) {
+    if depth >= MAX_FORMS { return }
+    let i = form.to_u64()
+    let group = d.resources.forms[i].group
+    let matrix = d.resources.forms[i].matrix
+    let layers = d.resources.forms[i].layers.clone()
+    if layers is .Some(groups) { s.emit(); s.out.marked_begin(groups) }
+    if d.resources.forms[i].open {
+        // pdf.js has begun the form by the time it sees the circle, and leaves it so.
+        if !group { s.emit(); s.out.form_begin(matrix) }
+        return
+    }
+    if group { s.emit() }
+    s.emit()
+    s.out.form_begin(matrix)
+    if group { s.open_list() }
+    // The bytes are lent to the scan: the form is open, so nothing else asks for them.
+    d.resources.forms[i].open = true
+    let data = std.mem.take(mut d.resources.forms[i].data)
+    d.scan(mut s, data, d.resources.forms[i].scope ?? scope, state, depth + 1)
+    d.resources.forms[i].data = move data
+    d.resources.forms[i].open = false
+    if group { s.join_list() }
+    s.emit()
+    s.out.form_end()
+    if group { s.emit() }
+    if layers.is_some() { s.emit(); s.out.marked_end() }
+}
+
+fn Document.scan_state(mut d: Document, mut s: Scan, scope: u32, name: str, mut state: State, depth: u64) {
+    let found = d.state_named(scope, name)
+    if found.font is .Some(font) { s.announce(font); state.font = true }
+    if found.mask is .Some(form) { d.scan_form(mut s, form, scope, state, depth) }
+    if !found.emits { return }
+    s.emit()
+    if found.width is .Some(width) { s.out.line_width(width) }
+}
+
+fn Document.scan_inline(mut d: Document, mut s: Scan, image: InlineImage, data: [u8]) {
+    let width = d.first_of(image.dict, "W", "Width").as_number() ?? 0.0
+    let height = d.first_of(image.dict, "H", "Height").as_number() ?? 0.0
+    if width * height > 1.0 || width <= 0.0 || height <= 0.0 { return }
+    let mask = d.first_of(image.dict, "IM", "ImageMask") == pdf.object.Object.Bool(true)
+    if mask && !d.is_solid(image.dict, data[image.from..image.to]) { s.emit() }
+    s.emit()
+}
+
+priv const INVISIBLE: i64 = 1
+priv const HIDDEN: i64 = 2
+priv const NO_VIEW: i64 = 32
+
+/// pdf.js puts the looks of annotations behind the page: first the notes, then the form fields, then the pop-ups.
+fn Document.scan_annotations(mut d: Document, mut s: Scan, page: u64) {
+    let dict = d.pages[page].dict.clone()
+    let .Some(items) = d.array(dict, "Annots") else { return }
+    for round in 0..3 {
+        for item in items {
+            let .Dictionary(note) = d.resolve(item) else { continue }
+            let kind = d.name(note, "Subtype") ?? ""
+            let turn = if kind == "Widget" { 1 } else if kind == "Popup" { 2 } else { 0 }
+            if turn != round { continue }
+            let flags = d.whole(note, "F") ?? 0
+            if flags & (INVISIBLE | HIDDEN | NO_VIEW) != 0 { continue }
+            d.scan_look(mut s, note, page)
+        }
+    }
+}
+
+priv fn Document.scan_look(mut d: Document, mut s: Scan, note: pdf.object.Dict, page: u64) {
+    let .Some(looks) = d.dict(note, "AP") else { return }
+    let .Some(raw) = looks.get_view("N") else { return }
+    let look = raw.to_owned()
+    if look is .Ref { number, .. } { if d.stream(number).is_none() { look = pdf.object.Object.Null } }
+    if look is .Null || look is .Dictionary(_) {
+        // One look per state, for a check box.
+        let .Dictionary(states) = d.resolve(raw) else { return }
+        let .Some(state) = d.name(note, "AS") else { return }
+        let .Some(chosen) = states.get_view(state) else { return }
+        look = chosen.to_owned()
+    }
+    let .Ref { number, .. } = look else { return }
+    let .Some(span) = d.stream(number) else { return }
+    let layers: Option<Vec<u32>> = if note.get_view("OC") is .Some(value) { .Some(d.layers_of(value)) } else { .None }
+    if layers is .Some(groups) { s.emit(); s.out.marked_begin(groups) }
+    let form = d.form(number, span)
+    let i = form.to_u64()
+    let scope = d.resources.forms[i].scope ?? d.add_scope(pdf.object.Dict.new())
+    let data = std.mem.take(mut d.resources.forms[i].data)
+    s.emit()
+    // A list of its own, that ends with the annotation.
+    s.open_list()
+    d.resources.forms[i].open = true
+    d.scan(mut s, data, scope, State {}, 1)
+    d.resources.forms[i].open = false
+    s.lists.truncate(s.lists.len() - 1)
+    d.resources.forms[i].data = move data
+    s.emit()
+    if layers.is_some() { s.emit(); s.out.marked_end() }
+}

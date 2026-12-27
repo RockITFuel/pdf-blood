@@ -1,0 +1,162 @@
+/// Where each object of a file stands: from its cross-reference tables and streams, newest first. As `XRef` in pdf.js.
+namespace pdf.read
+
+@derive(Copy, Eq, Show)
+priv enum Place {
+    Unknown
+    Free
+    /// From the start of the file.
+    At { offset: u64, generation: u32 }
+    /// In an object stream.
+    Packed { stream: u32 }
+}
+
+/// The unpacked bytes of an object stream and where each object starts in them.
+priv struct Pack { data: Vec<u8>, starts: Map<u32, u64> }
+
+@derive(Copy)
+pub struct Limits {
+    /// All streams of one document together, unpacked. The heaviest real drawing measured takes 45 MB, and as much again for its text.
+    max_unpacked_bytes: u64 = 536_870_912
+    max_pages: u64 = 50_000
+    /// Of one page, with its forms each time they are drawn. The largest real page measured has 1.7 million.
+    max_operators: u64 = 30_000_000
+}
+
+pub struct Document {
+    priv data: Vec<u8>
+    priv places: Vec<Place>
+    priv packs: Map<u32, Pack>
+    priv trailer: pdf.object.Dict
+    priv limits: Limits
+    priv unpack_left: u64
+    /// Operators read for the page that is being read.
+    priv operators: u64
+    priv exceeded: bool
+    /// Object streams that are being read inside one another, and functions read so far: the file chooses both.
+    priv open_packs: u64
+    priv functions: u64
+    /// An object did not stand where the table says.
+    priv misplaced: bool
+    /// The tables could not be used, so the file was searched for objects.
+    pub repaired: bool
+    pub pages: Vec<Page>
+    priv resources: Resources
+}
+
+/// The first section that names an object wins, because the newest comes first. Numbers that a file of this size cannot
+/// hold are left out, or one line of a table could ask for gigabytes.
+fn Document.claim(mut d: Document, number: u64, place: Place) {
+    if number >= std.num.max(d.data.len(), 1_000_000) { return }
+    // Twice as many each time, or a table of a million rows would copy itself a million times.
+    let known = d.places.len()
+    if number >= known { d.places.append_move(Vec.filled(std.num.max(number + 1 - known, known), Place.Unknown)) }
+    if d.places[number] == .Unknown { d.places[number] = place }
+}
+
+/// The offset behind the last `startxref`, or 0.
+priv fn last_startxref(data: [u8]) -> u64 {
+    let at = data.len()
+    while at > 0 {
+        at -= 1
+        if data[at] != 's' || !starts_at(data, at, b"startxref") { continue }
+        let next = at + 9
+        return take_digits(data, mut next) ?? 0
+    }
+    0
+}
+
+/// Follows the sections from `first`. A section that cannot be read is left out, the rest still counts.
+fn Document.read_sections(mut d: Document, first: [u64]) {
+    let queue: Vec<u64> = first.to_vec()
+    let next: u64 = 0
+    while next < queue.len() {
+        let at = queue[next]
+        next += 1
+        let seen = false
+        for i in 0..next - 1 { if queue[i] == at { seen = true } }
+        // A real file has a section per time it was saved; each costs a search through the ones before.
+        if seen || next > 10_000 { continue }
+        let section = (try d.read_section(at)).ok()
+        let .Some(trailer) = move section else { continue }
+        if trailer.get_view("XRefStm") is .Some(hybrid) { if hybrid.as_whole() is .Some(offset) { if offset > 0 { queue.push(offset.to_u64()) } } }
+        if trailer.get_view("Prev") is .Some(previous) { if previous.as_whole() is .Some(offset) { if offset > 0 { queue.push(offset.to_u64()) } } }
+        if d.trailer.keys.is_empty() { d.trailer = move trailer }
+    }
+}
+
+fn Document.read_section(mut d: Document, offset: u64) -> pdf.object.Dict fails { BadSyntax } {
+    let at = offset
+    if take_word(d.data, mut at, b"xref") { d.read_table(at)? } else { d.read_table_stream(offset)? }
+}
+
+fn Document.read_table(mut d: Document, from: u64) -> pdf.object.Dict fails { BadSyntax } {
+    let at = from
+    while !take_word(d.data, mut at, b"trailer") {
+        let first = take_digits(d.data, mut at) ?? fail BadSyntax {}
+        let count = take_digits(d.data, mut at) ?? fail BadSyntax {}
+        for i in 0..count {
+            let offset = take_digits(d.data, mut at) ?? fail BadSyntax {}
+            let generation = take_digits(d.data, mut at) ?? fail BadSyntax {}
+            let used = take_word(d.data, mut at, b"n")
+            if !used && !take_word(d.data, mut at, b"f") { fail BadSyntax {} }
+            // Some writers count from 1 and mean 0.
+            if i == 0 && !used && first == 1 { first = 0 }
+            d.claim(first + i, if used { .At { offset, generation: std.num.min(generation, 0xffff_ffff).to_u32() } } else { .Free })
+        }
+        if !d.places.is_empty() && d.places[0] is .At { .. } { fail BadSyntax {} }
+    }
+    let trailer = parse_object(d.data, mut at)?
+    match move trailer { .Dictionary(found) => found, _ => fail BadSyntax {} }
+}
+
+fn Document.read_table_stream(mut d: Document, offset: u64) -> pdf.object.Dict fails { BadSyntax } {
+    let at = offset
+    let _ = take_digits(d.data, mut at) ?? fail BadSyntax {}
+    let _ = take_digits(d.data, mut at) ?? fail BadSyntax {}
+    if !take_word(d.data, mut at, b"obj") { fail BadSyntax {} }
+    let .Some(span) = d.stream_from(at) else { fail BadSyntax {} }
+    let table = d.unpack(span) ?? fail BadSyntax {}
+    let widths = whole_numbers(span.dict, "W")
+    if widths.len() < 3 || widths[0] > 8 || widths[1] > 8 || widths[2] > 8 { fail BadSyntax {} }
+    let row = widths[0] + widths[1] + widths[2]
+    if row == 0 { fail BadSyntax {} }
+    let ranges = whole_numbers(span.dict, "Index")
+    if ranges.is_empty() { ranges = [0, parameter_of(span.dict, "Size")] }
+    let next: u64 = 0
+    for range in 0..ranges.len() / 2 {
+        for i in 0..ranges[range * 2 + 1] {
+            if next + row > table.len() { fail BadSyntax {} }
+            let kind = if widths[0] == 0 { 1 } else { big_endian(table, next, widths[0]) }
+            let second = big_endian(table, next + widths[0], widths[1])
+            let third = big_endian(table, next + widths[0] + widths[1], widths[2])
+            next += row
+            d.claim(ranges[range * 2].wrapping_add(i), match kind {
+                0 => .Free,
+                1 => .At { offset: second, generation: std.num.min(third, 0xffff_ffff).to_u32() },
+                2 => .Packed { stream: std.num.min(second, 0xffff_ffff).to_u32() },
+                _ => fail BadSyntax {},
+            })
+        }
+    }
+    span.dict.clone()
+}
+
+priv fn parameter_of(dict: pdf.object.Dict, key: str) -> u64 {
+    if dict.get_view(key) is .Some(value) { std.num.max(value.as_whole() ?? 0, 0).to_u64() } else { 0 }
+}
+
+priv fn whole_numbers(dict: pdf.object.Dict, key: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if dict.get_view(key) is .Some(value) {
+        if value is .Array(items) { for item in items { out.push(std.num.max(item.as_whole() ?? 0, 0).to_u64()) } }
+    }
+    out
+}
+
+/// At most eight bytes, so it always fits.
+priv fn big_endian(data: [u8], at: u64, count: u64) -> u64 {
+    let value: u64 = 0
+    for i in 0..count { value = (value << 8) | data[at + i].to_u64() }
+    value
+}

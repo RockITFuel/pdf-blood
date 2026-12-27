@@ -1,0 +1,435 @@
+/// The text of a page as pieces with a place, put together as pdf.js's `getTextContent` does: letters that follow on each
+/// other are one piece, a gap is a space, and a jump starts a new piece.
+namespace pdf.read
+
+pub struct TextItem {
+    text: str
+    /// From text to page: `[a, b, c, d, x, y]`, with the size of the letters in it.
+    transform: [f64; 6]
+    /// In points, along the text and across it.
+    width: f64
+    height: f64
+    /// Its name is `Document.font_name`.
+    font: u32
+    line_end: bool
+}
+
+priv const IDENTITY: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+priv const NO_FONT: u32 = 0xffff_ffff
+
+priv struct TextState {
+    ctm: [f64; 6]
+    text: [f64; 6]
+    line: [f64; 6]
+    font: u32
+    /// The name the page gave the font: the same name and size again changes nothing.
+    named: u32
+    size: f64
+    char_spacing: f64
+    word_spacing: f64
+    leading: f64
+    stretch: f64
+    rise: f64
+}
+
+/// The piece that is being put together. What it measured stays after it is done: the next letter is compared with it.
+priv struct Piece {
+    active: bool
+    text: str
+    parts: u64
+    width: f64
+    height: f64
+    total_width: f64
+    total_height: f64
+    vertical: bool
+    before: Option<[f64; 6]>
+    rise: f64
+    advance: f64
+    size: f64
+    transform: [f64; 6]
+    font: u32
+    /// The last two characters: whether they were spaces, and which of the two comes next.
+    space: [bool; 2]
+    next: u64
+    /// The font and size of the text before.
+    last_font: u32
+    last_named: u32
+    last_size: f64
+}
+
+/// Shares of the font size that pdf.js takes for a gap: under 0.03 is none, from 0.102 a space, over 0.6 a new piece.
+priv const NO_GAP: f64 = 0.03
+priv const SPACE: f64 = 0.102
+priv const WIDE_GAP: f64 = 0.6
+priv const BACKWARD: f64 = -0.2
+
+priv struct Reading { out: Vec<TextItem>, names: Vec<str>, view: [f64; 4] }
+
+fn times(m: [f64; 6], n: [f64; 6]) -> [f64; 6] {
+    [
+        m[0] * n[0] + m[2] * n[1], m[1] * n[0] + m[3] * n[1], m[0] * n[2] + m[2] * n[3], m[1] * n[2] + m[3] * n[3],
+        m[0] * n[4] + m[2] * n[5] + m[4], m[1] * n[4] + m[3] * n[5] + m[5],
+    ]
+}
+
+/// The text of page `page`, counted from 0, in the order the page draws it.
+pub fn Document.text(mut d: Document, page: u64) -> Vec<TextItem> fails { Error } {
+    if page >= d.pages.len() { fail .NoSuchPage }
+    let content = d.page_content(page)
+    let scope = d.page_scope(page)
+    let r = Reading { out: [], names: [], view: d.pages[page].view }
+    let start = TextState {
+        ctm: IDENTITY, text: IDENTITY, line: IDENTITY, font: NO_FONT, named: NO_FONT, size: 0.0, char_spacing: 0.0, word_spacing: 0.0,
+        leading: 0.0, stretch: 1.0, rise: 0.0,
+    }
+    d.operators = 0
+    d.read_text(mut r, content, scope, start, 0)
+    if d.exceeded { fail .TooLarge }
+    let Reading { out, .. } = move r
+    out
+}
+
+priv fn Document.read_text(mut d: Document, mut r: Reading, data: [u8], scope: u32, start: TextState, depth: u64) {
+    let c = Content.new()
+    let t = start.clone()
+    let saved: Vec<TextState> = []
+    let p = Piece {
+        active: false, text: "", parts: 0, width: 0.0, height: 0.0, total_width: 0.0, total_height: 0.0, vertical: false, before: .None, rise: 0.0,
+        advance: 0.0, size: 0.0, transform: IDENTITY, font: NO_FONT, space: [true, true], next: 0, last_font: start.font, last_named: start.named, last_size: start.size,
+    }
+    loop {
+        let op = c.next(data, d.resources.words) catch { BadSyntax {} => break }
+        if !d.count_operator() { break }
+        match op {
+            .End => break,
+            .Save => saved.push(t.clone()),
+            .Restore => t = saved.pop() ?? t,
+            .Transform => if c.all_numbers() { t.ctm = times(t.ctm, c.six()) },
+            .Font => {
+                let name = c.name(data, 0) ?? ""
+                let size = c.args[1].value
+                let named = r.number_of(name)
+                if t.font != NO_FONT && t.named == named && t.size == size { continue }
+                t.named = named
+                t.size = size
+                t.font = d.font_named(scope, name)
+                d.load_font(t.font)
+            },
+            .GraphicsState => if c.name(data, 0) is .Some(name) {
+                if d.state_named(scope, name).font is .Some(font) {
+                    p.finish(mut r)
+                    t.font = font
+                    t.named = NO_FONT
+                    t.size = d.state_font_size(scope, name)
+                    d.load_font(font)
+                }
+            },
+            .Rise => t.rise = c.args[0].value,
+            .HorizontalScale => t.stretch = c.args[0].value / 100.0,
+            .Leading => t.leading = c.args[0].value,
+            .CharSpacing => t.char_spacing = c.args[0].value,
+            .WordSpacing => t.word_spacing = c.args[0].value,
+            .BeginText => { t.text = IDENTITY; t.line = IDENTITY },
+            .MoveText | .MoveTextSetLeading => {
+                if op == .MoveTextSetLeading { t.leading = -c.args[1].value }
+                t.new_line(c.args[0].value, c.args[1].value)
+            },
+            .NextLine => t.new_line(0.0, -t.leading),
+            .TextMatrix => if c.all_numbers() {
+                t.text = c.six()
+                t.line = t.text
+                p.rescale(t)
+            },
+            .ShowText | .NextLineShowText | .SpacedNextLineShowText => {
+                if t.font == NO_FONT { continue }
+                let operand = c.args[c.args.len() - 1]
+                if op == .SpacedNextLineShowText { t.word_spacing = c.args[0].value; t.char_spacing = c.args[1].value }
+                if op != .ShowText { t.new_line(0.0, -t.leading) }
+                if operand.kind != .Text && operand.kind != .Hex { continue }
+                let at = operand.from
+                let bytes = if operand.kind == .Text { scan_string(data, mut at) } else { scan_hex(data, mut at) }
+                d.show(mut r, mut p, mut t, bytes, 0.0)
+            },
+            .ShowSpacedText => {
+                if t.font == NO_FONT { continue }
+                if c.args[0].kind != .Array { break }
+                d.show_spaced(mut r, mut p, mut t, data[c.args[0].from + 1..c.args[0].to])
+            },
+            .XObject => {
+                p.finish(mut r)
+                let .Some(name) = c.name(data, 0) else { continue }
+                let .Form(form) = d.object_named(scope, name) else { continue }
+                let i = form.to_u64()
+                if d.resources.forms[i].open || depth >= MAX_FORMS { continue }
+                let inner = t.clone()
+                if d.resources.forms[i].matrix is .Some(matrix) { inner.ctm = times(t.ctm, matrix) }
+                d.resources.forms[i].open = true
+                let bytes = std.mem.take(mut d.resources.forms[i].data)
+                d.read_text(mut r, bytes, d.resources.forms[i].scope ?? scope, inner, depth + 1)
+                d.resources.forms[i].data = move bytes
+                d.resources.forms[i].open = false
+            },
+            .BeginMarked | .BeginMarkedWith | .EndMarked => p.finish(mut r),
+            _ => {},
+        }
+    }
+    p.finish(mut r)
+}
+
+fn Content.six(c: Content) -> [f64; 6] { [c.args[0].value, c.args[1].value, c.args[2].value, c.args[3].value, c.args[4].value, c.args[5].value] }
+
+/// A number for a name, the same for the same name.
+priv fn Reading.number_of(mut r: Reading, name: str) -> u32 {
+    for i in 0..r.names.len() { if r.names[i] == name { return i.to_u32() } }
+    r.names.push(name.clone())
+    (r.names.len() - 1).to_u32()
+}
+
+priv fn TextState.new_line(mut t: TextState, x: f64, y: f64) {
+    t.line = shifted(t.line, x, y)
+    t.text = t.line
+}
+
+@inline
+priv fn shifted(m: [f64; 6], x: f64, y: f64) -> [f64; 6] { [m[0], m[1], m[2], m[3], m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]] }
+
+/// Strings with corrections between them. Strings without one in between are one text: a code may be split over them.
+priv fn Document.show_spaced(mut d: Document, mut r: Reading, mut p: Piece, mut t: TextState, data: [u8]) {
+    let factor = if d.resources.fonts[t.font.to_u64()].font.vertical { t.size / 1000.0 } else { -t.size / 1000.0 }
+    let bytes: Vec<u8> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let b = data[at]
+        if b == '(' { let more = scan_string(data, mut at); bytes.append_copy(more); continue }
+        if b == '<' && peek(data, at + 1) != '<' { let more = scan_hex(data, mut at); bytes.append_copy(more); continue }
+        if is_digit(b) || b == '-' || b == '.' || b == '+' {
+            let value = scan_number(data, mut at) catch { BadSyntax {} => { at += 1; continue } }
+            if value != 0.0 {
+                d.show(mut r, mut p, mut t, bytes, value * factor)
+                bytes.clear()
+            }
+            continue
+        }
+        if b == '<' || b == '[' { let _ = parse_object(data, mut at) ?? .Null; continue }
+        at += 1
+    }
+    if !bytes.is_empty() { d.show(mut r, mut p, mut t, bytes, 0.0) }
+}
+
+/// One text, and the extra space after it.
+priv fn Document.show(mut d: Document, mut r: Reading, mut p: Piece, mut t: TextState, bytes: [u8], extra: f64) {
+    let f = t.font.to_u64()
+    if p.last_size != t.size || (p.last_named != t.named && p.last_font != t.font && !d.same_look(p.last_font, t.font)) {
+        p.finish(mut r)
+        p.last_size = t.size
+        p.last_named = t.named
+        p.last_font = t.font
+    }
+    let vertical = d.resources.fonts[f].font.vertical
+    let base = if vertical { -t.char_spacing } else { t.char_spacing }
+    if bytes.is_empty() { if base + extra != 0.0 { t.advance(vertical, base + extra) }; return }
+    if d.resources.fonts[f].font.broken { return }
+    let scale = d.resources.fonts[f].font.scale * t.size
+    let raised = d.resources.fonts[f].font.type3_height
+    let two = d.resources.fonts[f].font.cmap.is_some()
+    let at: u64 = 0
+    while at < bytes.len() {
+        let code = bytes[at].to_u32()
+        let size: u64 = 1
+        if two { if d.resources.fonts[f].font.cmap is .Some(map) { let (found, count) = map.read(bytes, at); code = found; size = count } }
+        let single_space = size == 1 && bytes[at] == 32
+        at += size
+        let g = d.resources.fonts[f].font.glyph(code)
+        let category = d.resources.fonts[f].font.glyphs[g].category
+        if category == .Format { continue }
+        let spacing = base + if at >= bytes.len() { extra } else { 0.0 }
+        let width = scale * if vertical { d.resources.fonts[f].font.glyphs[g].vertical_width } else { d.resources.fonts[f].font.glyphs[g].width }
+        if single_space { spacing += t.word_spacing }
+        if category == .Space {
+            t.advance(vertical, if vertical { spacing - width } else { spacing + width })
+            let _ = p.remember(true)
+            continue
+        }
+        if category != .Diacritic && !p.place(mut r, t, vertical, width, raised) {
+            // Off the page. pdf.js leaves out the space between letters here, and so does this.
+            if vertical { t.text = shifted(t.text, 0.0, width) } else { t.text = shifted(t.text, width * t.stretch, 0.0) }
+            continue
+        }
+        if !p.active { p.begin(t, vertical, raised) }
+        let step = if category == .Diacritic { 0.0 } else if vertical { width } else { width * t.stretch }
+        if vertical { t.text = shifted(t.text, 0.0, step); p.height += step.abs() } else { t.text = shifted(t.text, step, 0.0); p.width += step }
+        if step != 0.0 {
+            p.before = .Some(t.placed(raised))
+            p.rise = t.rise
+        }
+        // A space that is drawn as one is only written when a letter follows.
+        if p.remember(d.resources.fonts[f].font.glyphs[g].text == " ") { p.text.push(" "); p.parts += 1 }
+        p.text.push(d.resources.fonts[f].font.glyphs[g].text)
+        p.parts += 1
+        if spacing != 0.0 { t.advance(vertical, spacing) }
+    }
+}
+
+priv fn Document.same_look(d: Document, a: u32, b: u32) -> bool {
+    if a == NO_FONT || b == NO_FONT { return false }
+    d.resources.fonts[a.to_u64()].name == d.resources.fonts[b.to_u64()].name && d.resources.fonts[a.to_u64()].font.vertical == d.resources.fonts[b.to_u64()].font.vertical
+}
+
+@inline
+priv fn TextState.advance(mut t: TextState, vertical: bool, by: f64) { t.text = if vertical { shifted(t.text, 0.0, -by) } else { shifted(t.text, by * t.stretch, 0.0) } }
+
+/// From letters to the page.
+priv fn TextState.placed(t: TextState, raised: Option<f64>) -> [f64; 6] {
+    let height = t.size
+    if raised is .Some(own) { if t.size <= 1.0 { height *= own } }
+    times(t.ctm, times(t.text, [t.size * t.stretch, 0.0, 0.0, height, 0.0, t.rise]))
+}
+
+/// Whether a space that was held back must now be written.
+priv fn Piece.remember(mut p: Piece, space: bool) -> bool {
+    let after = (p.next + 1) % 2
+    let owed = !p.space[p.next] && p.space[after]
+    p.space[p.next] = space
+    p.next = after
+    owed
+}
+
+priv fn Piece.owes_space(p: Piece) -> bool { !p.space[p.next] && p.space[(p.next + 1) % 2] }
+
+priv fn Piece.forget(mut p: Piece) { p.space = [true, true]; p.next = 0 }
+
+priv fn scale_of(t: TextState) -> f64 { t.ctm[0].hypot(t.ctm[1]) * t.line[0].hypot(t.line[1]) }
+
+priv fn Piece.begin(mut p: Piece, t: TextState, vertical: bool, raised: Option<f64>) {
+    p.font = t.font
+    p.transform = t.placed(raised)
+    p.vertical = vertical
+    p.width = if vertical { p.transform[0].hypot(p.transform[1]) } else { 0.0 }
+    p.height = if vertical { 0.0 } else { p.transform[2].hypot(p.transform[3]) }
+    p.total_width = p.width
+    p.total_height = p.height
+    p.advance = scale_of(t)
+    p.size = t.size
+    p.active = true
+}
+
+/// The scale changed within a piece: what it measured so far is counted in points.
+priv fn Piece.rescale(mut p: Piece, t: TextState) {
+    if !p.active { return }
+    let scale = scale_of(t)
+    if scale == p.advance { return }
+    if p.vertical { p.total_height += p.height * p.advance; p.height = 0.0 } else { p.total_width += p.width * p.advance; p.width = 0.0 }
+    p.advance = scale
+}
+
+/// Without a size, as text at scale 0 has, there is no length; pdf.js gives NaN.
+priv fn length(x: f64) -> f64 { if x.is_finite() { x.abs() } else { 0.0 } }
+
+priv fn Piece.finish(mut p: Piece, mut r: Reading) { p.end(mut r, false) }
+
+priv fn Piece.end(mut p: Piece, mut r: Reading, line_end: bool) {
+    if !p.active { return }
+    if p.vertical { p.total_height += p.height * p.advance } else { p.total_width += p.width * p.advance }
+    r.out.push(TextItem { text: normalized(p.text), transform: p.transform, width: length(p.total_width), height: length(p.total_height), font: p.font, line_end })
+    p.active = false
+    p.text = ""
+    p.parts = 0
+}
+
+priv fn Piece.end_line(mut p: Piece, mut r: Reading, t: TextState, now: [f64; 6]) {
+    p.forget()
+    if p.active { p.end(mut r, true) } else { r.out.push(TextItem { text: "", transform: now, width: 0.0, height: 0.0, font: t.font, line_end: true }) }
+}
+
+priv fn Piece.gap(p: Piece, mut r: Reading, width: f64, height: f64, transform: [f64; 6]) {
+    r.out.push(TextItem { text: " ", transform, width: length(width), height: length(height), font: p.font, line_end: false })
+}
+
+/// Compares the next letter with the end of the one before, and ends the piece or adds a space where that asks for it.
+/// False when the letter is off the page.
+priv fn Piece.place(mut p: Piece, mut r: Reading, t: TextState, vertical: bool, width: f64, raised: Option<f64>) -> bool {
+    let now = t.placed(raised)
+    let x = now[4]
+    let y = now[5]
+    if vertical { if x < r.view[0] || x > r.view[2] || y + width < r.view[1] || y > r.view[3] { return false } }
+    else if x + width < r.view[0] || x > r.view[2] || y < r.view[1] || y > r.view[3] { return false }
+    let .Some(before) = p.before else { return true }
+    if before[4] == x && before[5] == y { return true }
+    // Along the text and across it, whichever way it is written.
+    let (ax, ay) = turned(now, now)
+    let (bx, by) = turned(before, now)
+    if vertical { p.compare_down(mut r, t, now, before, (by - ay) / p.advance, ax - bx) } else { p.compare_along(mut r, t, now, before, (ax - bx) / p.advance, ay - by) }
+    true
+}
+
+priv fn turned(m: [f64; 6], now: [f64; 6]) -> (f64, f64) {
+    if now[0] != 0.0 && now[1] == 0.0 && now[2] == 0.0 { return if now[0] > 0.0 { (m[4], m[5]) } else { (-m[4], -m[5]) } }
+    if now[1] != 0.0 && now[0] == 0.0 && now[3] == 0.0 { return if now[1] > 0.0 { (m[5], m[4]) } else { (-m[5], -m[4]) } }
+    let scale = m[0].hypot(m[1])
+    ((m[0] * m[4] + m[1] * m[5]) / scale, (m[2] * m[4] + m[3] * m[5]) / scale)
+}
+
+/// Which way the text goes: by its length so far, or by that of the parts before. Text without a size has none, and then every
+/// comparison with it is false, as in pdf.js.
+priv fn way_of(now: f64, total: f64) -> f64 {
+    let x = if now == 0.0 || now.is_nan() { total } else { now }
+    if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { x }
+}
+
+priv fn Piece.compare_along(mut p: Piece, mut r: Reading, t: TextState, now: [f64; 6], before: [f64; 6], along: f64, across: f64) {
+    let way = way_of(p.width, p.total_width)
+    if along < way * p.size * BACKWARD {
+        if across.abs() > 0.5 * p.height { p.end_line(mut r, t, now); return }
+        p.forget()
+        p.finish(mut r)
+        return
+    }
+    let raised = t.rise - p.rise
+    let corrected = if raised == 0.0 { across } else { across - now[3] / t.size * raised }
+    if corrected.abs() > p.height { p.end_line(mut r, t, now); return }
+    if along <= way * p.size * NO_GAP { p.forget() }
+    if along <= way * p.size * SPACE {
+        if p.owes_space() {
+            p.forget()
+            p.finish(mut r)
+            p.gap(mut r, along.abs(), 0.0, before)
+        } else { p.width += along }
+    } else if !p.add_space(mut r, along, way, before) {
+        if p.parts == 0 { p.forget(); p.gap(mut r, along.abs(), 0.0, before) } else { p.width += along }
+    }
+    if across.abs() > p.height * 0.25 { p.finish(mut r) }
+}
+
+priv fn Piece.compare_down(mut p: Piece, mut r: Reading, t: TextState, now: [f64; 6], before: [f64; 6], down: f64, across: f64) {
+    let way = way_of(p.height, p.total_height)
+    if down < way * p.size * BACKWARD {
+        if across.abs() > 0.5 * p.width { p.end_line(mut r, t, now); return }
+        p.forget()
+        p.finish(mut r)
+        return
+    }
+    if across.abs() > p.width { p.end_line(mut r, t, now); return }
+    if down <= way * p.size * NO_GAP { p.forget() }
+    if down <= way * p.size * SPACE {
+        if p.owes_space() {
+            p.forget()
+            p.finish(mut r)
+            p.gap(mut r, 0.0, down.abs(), before)
+        } else { p.height += down }
+    } else if !p.add_space(mut r, down, way, before) {
+        if p.parts == 0 { p.forget(); p.gap(mut r, 0.0, down.abs(), before) } else { p.height += down }
+    }
+    if across.abs() > p.width * 0.25 { p.finish(mut r) }
+}
+
+/// A gap of a space becomes one in the text (false); a wider one a piece of its own (true).
+priv fn Piece.add_space(mut p: Piece, mut r: Reading, gap: f64, way: f64, before: [f64; 6]) -> bool {
+    if way * p.size * SPACE <= gap && gap <= way * p.size * WIDE_GAP {
+        if p.active { p.forget(); p.text.push(" "); p.parts += 1 }
+        return false
+    }
+    p.finish(mut r)
+    p.forget()
+    if p.vertical { p.gap(mut r, 0.0, gap.abs(), before) } else { p.gap(mut r, gap.abs(), 0.0, before) }
+    true
+}

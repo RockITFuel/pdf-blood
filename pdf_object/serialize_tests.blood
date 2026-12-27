@@ -1,0 +1,32 @@
+namespace pdf.object
+
+priv fn written(o: Object) -> str {
+    let out = std.bytes.Bytes.new()
+    push_object(mut out, o)
+    std.text.from_utf8_lossy(out)
+}
+
+test "numbers have at most six decimals and no exponent" {
+    assert written(.Number(595.28)) == "595.28"
+    assert written(.Number(0.1 + 0.2)) == "0.3"
+    assert written(.Number(-0.0000001)) == "0"
+    assert written(.Number(1.0 / 3.0)) == "0.333333"
+    assert written(.Number(-12.0)) == "-12"
+    assert written(.Number(std.f64.NAN)) == "0"
+}
+
+test "names and strings are escaped" {
+    assert written(Object.name("A B#(ü")) == "/A#20B#23#28#FC"
+    assert written(.Text { bytes: b"(a)\\\n\xe9" }) == "(\\(a\\)\\\\\\n\\351)"
+    assert written(.Text { bytes: b"\x00\xff", hex: true }) == "<00FF>"
+}
+
+test "a dictionary keeps its order, a stream gets its real length" {
+    let d = Dict.new()
+    d.set("B", .Number(1.0))
+    d.set("A", Object.reference(7))
+    d.set("B", .Bool(true))
+    d.set("Length", .Number(99.0))
+    assert written(.Stream { dict: d, data: b"abc" }) == "<< /B true /A 7 0 R /Length 3 >>\nstream\nabc\nendstream"
+    assert written(.Array([.Null, Object.numbers([1.0, 2.5])])) == "[null [1 2.5]]"
+}

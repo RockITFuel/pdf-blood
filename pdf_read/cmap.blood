@@ -1,0 +1,180 @@
+/// Character maps: from the bytes of a string to codes, and from codes to glyphs (`CMap`) or to text (`ToUnicode`).
+namespace pdf.read
+
+/// `sizes` says how many bytes a code takes: the first size whose ranges hold it.
+struct CMap { identity: bool, vertical: bool, sizes: [Vec<(u32, u32)>; 4], glyphs: Map<u32, u32> }
+
+/// What codes stand for as text. pdf.js calls a map without entries an identity: a code is then its own character.
+struct Meaning { texts: Map<u32, str>, identity: Option<(u32, u32)> }
+
+/// Codes one map may give a meaning. A font has at most 65,536 glyphs, but a hostile range can ask for four billion.
+priv const MAX_CODES: u64 = 200_000
+
+/// Bytes one code of a range may stand for: the most that the PDF specification allows.
+priv const MAX_TEXT: u64 = 512
+
+fn CMap.identity(vertical: bool) -> CMap { CMap { identity: true, vertical, sizes: [[], [(0, 0xffff)], [], []], glyphs: Map.new<u32, u32>() } }
+
+fn CMap.glyph(m: CMap, code: u32) -> u32 {
+    if m.identity { return code }
+    if m.glyphs.get_view(code) is .Some(glyph) { glyph.to_owned() } else { code }
+}
+
+/// The code at `at` and how many bytes it takes.
+fn CMap.read(m: CMap, text: [u8], at: u64) -> (u32, u64) {
+    let code: u32 = 0
+    for size in 0u64..4 {
+        code = (code << 8) | (if at + size < text.len() { text[at + size].to_u32() } else { 0 })
+        for (low, high) in m.sizes[size] { if code >= low && code <= high { return (code, size + 1) } }
+    }
+    (0, 1)
+}
+
+priv fn whole_of(bytes: [u8]) -> u32 {
+    let value: u32 = 0
+    for b in bytes { value = (value << 8) | b.to_u32() }
+    value
+}
+
+/// Text in UTF-16, high byte first. A half pair becomes U+FFFD.
+priv fn utf16(bytes: [u8]) -> str {
+    let out: str = ""
+    let count = (bytes.len() + 1) / 2
+    let i: u64 = 0
+    while i < count {
+        let unit = unit_at(bytes, i)
+        i += 1
+        if unit & 0xfc00 == 0xd800 && i < count {
+            let low = unit_at(bytes, i)
+            if low & 0xfc00 == 0xdc00 {
+                i += 1
+                unit = ((unit & 0x3ff) << 10) + (low & 0x3ff) + 0x10000
+            }
+        }
+        out.push(character(unit))
+    }
+    out
+}
+
+/// An odd count misses its first byte.
+priv fn unit_at(bytes: [u8], i: u64) -> u32 {
+    let lead = bytes.len() % 2
+    if i == 0 && lead == 1 { return bytes[0].to_u32() }
+    bytes[i * 2 - lead].to_u32() * 256 + bytes[i * 2 + 1 - lead].to_u32()
+}
+
+/// Reads a CMap with glyph numbers. `None` when it builds on a map that is not in the file.
+fn parse_cmap(data: [u8]) -> Option<CMap> {
+    let out = CMap { identity: false, vertical: false, sizes: [[], [], [], []], glyphs: Map.new<u32, u32>() }
+    let at: u64 = 0
+    let last = ""
+    while at < data.len() {
+        // A damaged token is passed over, as pdf.js does.
+        let token = next_token(data, mut at) catch { BadSyntax {} => { at += 1; continue } }
+        match token {
+            .End => break,
+            .Name(name) => {
+                if name == "WMode" { if (next_token(data, mut at) ?? Token.End) is .Number(mode) { out.vertical = mode != 0.0 } }
+                last = name.clone()
+            },
+            .Word { from, to } => match std.text.from_utf8_lossy(data[from..to]) {
+                "endcmap" => break,
+                "usecmap" => {
+                    if !last.starts_with("Identity-") { return .None }
+                    if out.sizes[1].is_empty() { out.sizes[1].push((0, 0xffff)) }
+                },
+                "begincodespacerange" => while two_strings(data, mut at) is .Some((low, high)) {
+                    if high.len() >= 1 && high.len() <= 4 { out.sizes[high.len() - 1].push((whole_of(low), whole_of(high))) }
+                },
+                "begincidchar" => while one_string(data, mut at) is .Some(code) {
+                    let .Number(glyph) = next_token(data, mut at) ?? .End else { break }
+                    if out.glyphs.len() < MAX_CODES { out.glyphs.insert(whole_of(code), glyph.to_u32()) }
+                },
+                "begincidrange" => while two_strings(data, mut at) is .Some((low, high)) {
+                    let .Number(glyph) = next_token(data, mut at) ?? .End else { break }
+                    let first = whole_of(low)
+                    let last_code = whole_of(high)
+                    let i: u32 = 0
+                    while first <= last_code && i <= last_code - first && out.glyphs.len() < MAX_CODES {
+                        out.glyphs.insert(first + i, glyph.to_u32().wrapping_add(i))
+                        i += 1
+                    }
+                },
+                _ => {},
+            },
+            _ => {},
+        }
+    }
+    .Some(out)
+}
+
+priv fn one_string(data: [u8], mut at: u64) -> Option<Vec<u8>> {
+    let token = next_token(data, mut at) ?? .End
+    match move token { .Text(bytes) => .Some(bytes), _ => .None }
+}
+
+priv fn two_strings(data: [u8], mut at: u64) -> Option<(Vec<u8>, Vec<u8>)> {
+    let .Some(first) = one_string(data, mut at) else { return .None }
+    let .Some(second) = one_string(data, mut at) else { return .None }
+    .Some((first.clone(), second.clone()))
+}
+
+/// Reads a `ToUnicode` map: the texts of codes.
+fn parse_meaning(data: [u8]) -> Map<u32, str> {
+    let out = Map.new<u32, str>()
+    let at: u64 = 0
+    while at < data.len() {
+        let token = next_token(data, mut at) catch { BadSyntax {} => { at += 1; continue } }
+        let .Word { from, to } = token else { if token is .End { break }; continue }
+        match std.text.from_utf8_lossy(data[from..to]) {
+            "endcmap" => break,
+            "beginbfchar" => while two_strings(data, mut at) is .Some((code, text)) { if out.len() < MAX_CODES { out.insert(whole_of(code), utf16(text)) } },
+            "beginbfrange" => while two_strings(data, mut at) is .Some((low, high)) { if !read_range(data, mut at, whole_of(low), whole_of(high), mut out) { break } },
+            // Glyph numbers here count as characters.
+            "begincidrange" => while two_strings(data, mut at) is .Some((low, high)) {
+                let .Number(first) = next_token(data, mut at) ?? .End else { break }
+                for i in 0u32..std.num.min(whole_of(high).wrapping_sub(whole_of(low)), 0xffff) + 1 { if out.len() < MAX_CODES { out.insert(whole_of(low).wrapping_add(i), character(first.to_u32().wrapping_add(i))) } }
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+/// The texts of a range: a list of them, or the first, of which the last byte counts on.
+priv fn read_range(data: [u8], mut at: u64, low: u32, high: u32, mut out: Map<u32, str>) -> bool {
+    if low > high { let _ = next_token(data, mut at) ?? .End; return true }
+    let count = (high - low).to_u64() + 1
+    let token = next_token(data, mut at) ?? .End
+    match move token {
+        .Text(first) => {
+            // The file chooses how long the text is and how often it is copied.
+            if first.len() > MAX_TEXT { return true }
+            let text = first.clone()
+            for i in 0..count {
+                if out.len() >= MAX_CODES { return false }
+                out.insert(low + i.to_u32(), utf16(text))
+                let place = text.len()
+                while place > 0 {
+                    place -= 1
+                    text[place] = text[place].wrapping_add(1)
+                    // Over 255 the byte before it goes up, and only that one.
+                    if text[place] != 0 || place + 1 < text.len() { break }
+                }
+            }
+            true
+        },
+        .Word { from, .. } if data[from] == '[' => {
+            let i: u64 = 0
+            while one_string(data, mut at) is .Some(text) {
+                if i < count && out.len() < MAX_CODES { out.insert(low + i.to_u32(), utf16(text)) }
+                i += 1
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// One character, or U+FFFD for a number that is none.
+fn character(code: u32) -> str { std.text.from_scalar(if code > 0x10ffff || (code >= 0xd800 && code < 0xe000) { 0xfffd } else { code }) }

@@ -1,0 +1,42 @@
+/// The examples of the standards themselves. That whole documents open is tested in `diff/`.
+namespace pdf_crypt
+
+priv fn counting(count: u64, step: u64 = 1) -> Vec<u8> { [(i * step).to_u8() for i in 0..count] }
+
+test "AES gives the blocks of FIPS 197" {
+    let t = Tables.new()
+    let zero: Vec<u8> = Vec.filled(16, 0)
+    let plain = counting(16, 17)
+    let short = seal_blocks(t, counting(16), zero, plain)
+    assert short == b"\x69\xc4\xe0\xd8\x6a\x7b\x04\x30\xd8\xcd\xb7\x80\x70\xb4\xc5\x5a"
+    let long = seal_blocks(t, counting(32), zero, plain)
+    assert long == b"\x8e\xa2\xb7\xca\x51\x67\x45\xbf\xea\xfc\x49\x90\x4b\x49\x60\x89"
+    assert open_blocks(t, counting(16), zero, short) == plain
+    assert open_blocks(t, counting(32), zero, long) == plain
+}
+
+test "what is sealed opens again, at every length" {
+    let t = Tables.new()
+    for size in 0u64..50 {
+        let data = counting(size, 5)
+        let sealed = seal_aes(t, counting(32), counting(16, 3), data)
+        assert sealed.len() == 16 + (size / 16 + 1) * 16
+        assert open_aes(t, counting(32), sealed) == data
+    }
+}
+
+test "damaged data gives what is there" {
+    let t = Tables.new()
+    let key = counting(16)
+    assert open_aes(t, key, []).is_empty()
+    assert open_aes(t, key, counting(31)).is_empty()
+    assert open_aes(t, counting(5), counting(64)).is_empty()
+    assert open_aes(t, key, counting(47)).len() <= 16
+    assert seal_blocks(t, key, counting(3), counting(16)).is_empty()
+}
+
+test "RC4 gives its known streams" {
+    assert rc4(b"Key", b"Plaintext") == b"\xbb\xf3\x16\xe8\xd9\x40\xaf\x0a\xd3"
+    assert rc4(b"Wiki", b"pedia") == b"\x10\x21\xbf\x04\x20"
+    assert rc4([], b"x").is_empty()
+}

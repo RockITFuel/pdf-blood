@@ -1,0 +1,132 @@
+/// The file itself: objects in order, the table of where they stand, and the trailer.
+namespace pdf.write
+
+priv struct Output { out: std.bytes.Bytes, offsets: Vec<u64> }
+
+/// The next object, and its number.
+priv fn Output.add(mut o: Output, object: pdf.object.Object) -> u32 {
+    o.offsets.push(o.out.len())
+    let number = o.offsets.len()
+    o.out.push_u64(number)
+    o.out.push_str(" 0 obj\n")
+    pdf.object.push_object(mut o.out, object)
+    o.out.push_str("\nendobj\n")
+    number.to_u32()
+}
+
+priv fn dictionary(kind: str) -> pdf.object.Dict {
+    let d = pdf.object.Dict.new()
+    d.set("Type", pdf.object.Object.name(kind))
+    d
+}
+
+/// The same document gives the same bytes. Without a page it gets an empty one, or no reader opens it.
+pub fn Document.save(d: Document) -> Vec<u8> {
+    let o = Output { out: std.bytes.Bytes.new(), offsets: [] }
+    // The second line tells programs that send files that this one is not text.
+    o.out.push_bytes(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n")
+    for face in d.faces {
+        let font = dictionary("Font")
+        font.set("Subtype", pdf.object.Object.name("Type1"))
+        font.set("BaseFont", pdf.object.Object.name(face.name()))
+        font.set("Encoding", pdf.object.Object.name("WinAnsiEncoding"))
+        let _ = o.add(.Dictionary(font))
+    }
+    // The page tree gets the next number and is written after its pages, which point to it. So its place is kept.
+    let tree = (o.offsets.len() + 1).to_u32()
+    let count = std.num.max(d.drafts.len(), 1)
+    let per_page = [if i < d.drafts.len() && !d.drafts[i].content.is_empty() { 2u32 } else { 1 } for i in 0..count]
+    let kids: Vec<pdf.object.Object> = []
+    let next = tree
+    for objects in per_page { next += objects; kids.push(pdf.object.Object.reference(next)) }
+    let pages = dictionary("Pages")
+    pages.set("Kids", .Array(kids))
+    pages.set("Count", .Number(count.to_f64()))
+    let _ = o.add(.Dictionary(pages))
+    if d.drafts.is_empty() { let _ = o.add(.Dictionary(page_of(d, .None, tree, 0))) }
+    for i in 0..d.drafts.len() {
+        let content: Option<u32> = if d.drafts[i].content.is_empty() { .None } else { .Some(o.add(d.content_of(i))) }
+        let _ = o.add(.Dictionary(page_of(d, .Some(i), tree, content ?? 0)))
+    }
+    let catalog = dictionary("Catalog")
+    catalog.set("Pages", pdf.object.Object.reference(tree))
+    let root = o.add(.Dictionary(catalog))
+    let info = d.info()
+    let trailer = pdf.object.Dict.new()
+    let about: Option<u32> = if info.keys.is_empty() { .None } else { .Some(o.add(.Dictionary(info))) }
+
+    let table = o.out.len()
+    o.out.push_str("xref\n0 ${o.offsets.len() + 1}\n0000000000 65535 f \n")
+    for offset in o.offsets {
+        let digits: str = ""
+        std.text.push_u64_pad_start(mut digits, offset, 10, std.text.Char('0'))
+        o.out.push_str(digits)
+        o.out.push_str(" 00000 n \n")
+    }
+    trailer.set("Size", .Number((o.offsets.len() + 1).to_f64()))
+    trailer.set("Root", pdf.object.Object.reference(root))
+    if about is .Some(number) { trailer.set("Info", pdf.object.Object.reference(number)) }
+    o.out.push_str("trailer\n")
+    pdf.object.push_object(mut o.out, .Dictionary(trailer))
+    o.out.push_str("\nstartxref\n$table\n%%EOF\n")
+    let Output { out, .. } = move o
+    out.into_vec()
+}
+
+priv fn Document.content_of(d: Document, page: u64) -> pdf.object.Object {
+    let dict = pdf.object.Dict.new()
+    let content: [u8] = d.drafts[page].content
+    if !d.compress { return .Stream { dict, data: content.to_vec() } }
+    dict.set("Filter", pdf.object.Object.name("FlateDecode"))
+    .Stream { dict, data: std.compress.deflate.deflate_zlib(content) }
+}
+
+priv fn page_of(d: Document, draft: Option<u64>, tree: u32, content: u32) -> pdf.object.Dict {
+    let page = dictionary("Page")
+    let size: [f64; 4] = if draft is .Some(i) { [0.0, 0.0, d.drafts[i].width, d.drafts[i].height] } else { [0.0, 0.0, 612.0, 792.0] }
+    page.set("MediaBox", pdf.object.Object.numbers(size))
+    page.set("Parent", pdf.object.Object.reference(tree))
+    let .Some(i) = draft else { return page }
+    if !d.drafts[i].faces.is_empty() {
+        let fonts = pdf.object.Dict.new()
+        for face in d.drafts[i].faces { for n in 0..d.faces.len() { if d.faces[n] == face { fonts.set("F${n + 1}", pdf.object.Object.reference((n + 1).to_u32())) } } }
+        let resources = pdf.object.Dict.new()
+        resources.set("Font", .Dictionary(fonts))
+        page.set("Resources", .Dictionary(resources))
+    }
+    if content > 0 { page.set("Contents", pdf.object.Object.reference(content)) }
+    page
+}
+
+priv fn Document.info(d: Document) -> pdf.object.Dict {
+    let info = pdf.object.Dict.new()
+    set_text(mut info, "Title", d.title)
+    set_text(mut info, "Author", d.author)
+    set_text(mut info, "Creator", d.creator)
+    set_text(mut info, "Producer", d.producer)
+    if d.created is .Some(at) { set_text(mut info, "CreationDate", .Some(date_text(at))) }
+    if d.modified is .Some(at) { set_text(mut info, "ModDate", .Some(date_text(at))) }
+    info
+}
+
+priv fn set_text(mut d: pdf.object.Dict, key: str, value: Option<str>) { if value is .Some(text) { d.set(key, .Text { bytes: windows_text(text), hex: false }) } }
+
+/// `D:20260101093000Z`. The days are counted in years that begin in March, so a leap day is the last of its year.
+priv fn date_text(seconds: i64) -> str {
+    // From the first of March of the year 0, before which no document was made.
+    let total = std.num.max(seconds + 719_468 * 86_400, 0)
+    let left = total % 86_400
+    let era = total / 86_400 / 146_097
+    let day = total / 86_400 % 146_097
+    let year = (day - day / 1_460 + day / 36_524 - day / 146_096) / 365
+    let in_year = day - (365 * year + year / 4 - year / 100)
+    let month = (5 * in_year + 2) / 153
+    let shown_month = if month < 10 { month + 3 } else { month - 9 }
+    let out = "D:"
+    let shown_year = year + era * 400 + if shown_month <= 2 { 1 } else { 0 }
+    for (value, size) in [(shown_year, 4u64), (shown_month, 2), (in_year - (153 * month + 2) / 5 + 1, 2), (left / 3_600, 2), (left / 60 % 60, 2), (left % 60, 2)] {
+        std.text.push_u64_pad_start(mut out, std.num.max(value, 0).to_u64(), size, std.text.Char('0'))
+    }
+    out.push("Z")
+    out
+}

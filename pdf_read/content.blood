@@ -1,0 +1,297 @@
+/// The operators of a content stream one by one, with their operands. As `EvaluatorPreprocessor.read` in pdf.js.
+namespace pdf.read
+
+@derive(Copy, Eq, Show)
+enum Kind { Number, Name, Text, Hex, Array, Dictionary, Bool, Image }
+
+/// Everything but a number stays where it is, at `[from, to)`, and is only read by the operator that needs it.
+@derive(Copy)
+struct Operand { kind: Kind, value: f64 = 0.0, from: u64 = 0, to: u64 = 0 }
+
+/// An image between `BI` and `EI`.
+struct InlineImage { dict: pdf.object.Dict, from: u64, to: u64 }
+
+struct Content {
+    at: u64
+    args: Vec<Operand>
+    /// Operands that were too many for an operator before this one; pdf.js gives them to one that has too few.
+    spare: Vec<Operand>
+    image: InlineImage
+    after_path: bool
+    bad_paths: u64
+}
+
+priv const MAX_OPERANDS: u64 = 33
+priv const MAX_BAD_PATHS: u64 = 10
+priv const POWERS: [f64; 16] = [1.0, 1.0e1, 1.0e2, 1.0e3, 1.0e4, 1.0e5, 1.0e6, 1.0e7, 1.0e8, 1.0e9, 1.0e10, 1.0e11, 1.0e12, 1.0e13, 1.0e14, 1.0e15]
+
+fn Content.new() -> Content {
+    Content { at: 0, args: Vec.with_capacity(MAX_OPERANDS + 1), spare: [], image: InlineImage { dict: pdf.object.Dict.new(), from: 0, to: 0 }, after_path: false, bad_paths: 0 }
+}
+
+/// The next operator; `args` then holds its operands. Fails where pdf.js gives the rest of the stream up.
+fn Content.next(mut c: Content, data: [u8], words: Words) -> Op fails { BadSyntax } {
+    c.args.clear()
+    let at = c.at
+    while at < data.len() {
+        let b = data[at]
+        let class = CLASS[b.to_u64()]
+        if class == 1 { at += 1; continue }
+        if is_digit(b) || b == '-' || b == '.' || b == '+' {
+            let value = read_number(data, mut at)?
+            c.push(Operand { kind: .Number, value })?
+            continue
+        }
+        if class == 2 {
+            if b == '%' { skip_space(data, mut at); continue }
+            let operand = read_operand(data, mut at)?
+            if operand is .Some(found) { c.push(found)? }
+            continue
+        }
+        let from = at
+        let row = words.next(data, mut at)?
+        if row == 0 { continue }
+        if row == NO_OPERATOR {
+            if std.bytes.eq(data[from..at], b"true") || std.bytes.eq(data[from..at], b"false") { c.push(Operand { kind: .Bool })? }
+            continue
+        }
+        let found = ROWS[row.to_u64() - 1]
+        if found.op == .InlineImage {
+            // `ID` and `EI` are read with their `BI`.
+            if found.word != "BI" { continue }
+            c.at = at
+            c.read_image(data, words)?
+            at = c.at
+            c.push(Operand { kind: .Image })?
+        }
+        let wanted = if found.op == .InlineImage { 1 } else { found.operands.to_u64() }
+        if !found.any && c.args.len() != wanted && !c.balance(wanted, found.op)? { continue }
+        c.after_path = is_path(found.op)
+        c.at = at
+        return found.op
+    }
+    c.at = at
+    .End
+}
+
+@inline
+priv fn is_path(op: Op) -> bool {
+    match op {
+        .MoveTo | .LineTo | .CurveTo | .CurveFromHere | .CurveToEnd | .ClosePath | .Rectangle | .Stroke | .CloseStroke | .Fill | .EvenOddFill
+        | .FillStroke | .EvenOddFillStroke | .CloseFillStroke | .CloseEvenOddFillStroke | .EndPath => true,
+        _ => false,
+    }
+}
+
+@inline
+priv fn Content.push(mut c: Content, operand: Operand) fails { BadSyntax } {
+    if c.args.len() == MAX_OPERANDS { fail BadSyntax {} }
+    c.args.push(operand)
+}
+
+/// Too many operands: the last ones count. Too few: earlier ones that were left over go before them, or the operator is skipped.
+@cold
+priv fn Content.balance(mut c: Content, wanted: u64, op: Op) -> bool fails { BadSyntax } {
+    if !c.after_path { c.bad_paths = 0 }
+    c.after_path = is_path(op)
+    if c.args.len() > wanted {
+        let extra = c.args.len() - wanted
+        for i in 0..extra { c.spare.push(c.args[i]) }
+        let kept = c.args[extra..].to_vec()
+        c.args = move kept
+        return true
+    }
+    let missing = wanted - c.args.len()
+    if c.spare.len() >= missing {
+        let filled = c.spare[c.spare.len() - missing..].to_vec()
+        for operand in c.args { filled.push(operand) }
+        c.spare.truncate(c.spare.len() - missing)
+        c.args = move filled
+        return true
+    }
+    c.spare.clear()
+    c.args.clear()
+    if is_path(op) {
+        c.bad_paths += 1
+        if c.bad_paths > MAX_BAD_PATHS { fail BadSyntax {} }
+    }
+    false
+}
+
+/// As `scan_number`, for the numbers most of a drawing is made of: up to 15 digits, which one division gets exactly right.
+@inline
+priv fn read_number(data: [u8], mut at: u64) -> f64 fails { BadSyntax } {
+    let from = at
+    let negative = data[at] == '-'
+    if negative { at += 1 }
+    let value: u64 = 0
+    let digits: u64 = 0
+    let dot: u64 = std.u64.MAX
+    while at < data.len() {
+        let b = data[at]
+        if is_digit(b) {
+            value = value.wrapping_mul(10).wrapping_add((b - '0').to_u64())
+            digits += 1
+        } else if b == '.' && dot == std.u64.MAX { dot = digits } else { break }
+        at += 1
+    }
+    let next = peek(data, at)
+    if digits == 0 || digits > 15 || next == '-' || (dot == digits && next == '.') {
+        at = from
+        return scan_number(data, mut at)?
+    }
+    let x = if dot == std.u64.MAX { value.to_f64() } else { value.to_f64() / POWERS[digits - dot] }
+    if negative { -x } else { x }
+}
+
+/// An operand that starts with a delimiter. A closing one on its own is passed over.
+priv fn read_operand(data: [u8], mut at: u64) -> Option<Operand> fails { BadSyntax } {
+    let from = at
+    let kind: Kind = match data[at] {
+        '(' => { skip_string(data, mut at); .Text },
+        '/' => {
+            at += 1
+            while at < data.len() && CLASS[data[at].to_u64()] == 0 { at += 1 }
+            .Name
+        },
+        '[' => { skip_composite(data, mut at)?; .Array },
+        '<' => if peek(data, at + 1) == '<' { skip_composite(data, mut at)?; .Dictionary } else { skip_hex(data, mut at); .Hex },
+        ')' => fail BadSyntax {},
+        '>' if peek(data, at + 1) == '>' => { at += 2; return .None },
+        _ => { at += 1; return .None },
+    }
+    .Some(Operand { kind, from, to: at })
+}
+
+priv fn skip_string(data: [u8], mut at: u64) {
+    let depth: u64 = 0
+    while at < data.len() {
+        let b = data[at]
+        at += 1
+        if b == '\\' { at = std.num.min(at + 1, data.len()) }
+        else if b == '(' { depth += 1 }
+        else if b == ')' {
+            depth -= 1
+            if depth == 0 { return }
+        }
+    }
+}
+
+priv fn skip_hex(data: [u8], mut at: u64) { at = std.num.min(std.bytes.find_byte(data, at, data.len(), '>') + 1, data.len()) }
+
+/// Past an array or dictionary with everything in it; each only ends at its own bracket.
+priv fn skip_composite(data: [u8], mut at: u64) fails { BadSyntax } {
+    let open: Vec<bool> = []
+    while at < data.len() {
+        let b = data[at]
+        let twice = peek(data, at + 1) == b.to_u32()
+        if is_space(b) || b == '%' { skip_space(data, mut at) }
+        else if b == '[' { open.push(false); at += 1 }
+        else if b == '<' && twice { open.push(true); at += 2 }
+        else if b == '<' { skip_hex(data, mut at) }
+        else if b == '(' { skip_string(data, mut at) }
+        else if b == ')' { fail BadSyntax {} }
+        else if b == ']' || b == '>' {
+            at += if b == '>' && twice { 2 } else { 1 }
+            if (b == ']' && !open[open.len() - 1]) || (b == '>' && twice && open[open.len() - 1]) {
+                open.truncate(open.len() - 1)
+                if open.is_empty() { return }
+            }
+        } else { at += 1 }
+    }
+    fail BadSyntax {}
+}
+
+/// From behind `BI` to behind `EI`.
+priv fn Content.read_image(mut c: Content, data: [u8], words: Words) fails { BadSyntax } {
+    let dict = pdf.object.Dict.new()
+    let at = c.at
+    loop {
+        skip_space(data, mut at)
+        if at >= data.len() || take_word(data, mut at, b"ID") { break }
+        if data[at] != '/' { fail BadSyntax {} }
+        let key = scan_name(data, mut at)
+        dict.set(key, parse_object(data, mut at)?)
+    }
+    let from = std.num.min(at + 1, data.len())
+    let filter = pdf.object.Object.Null
+    if dict.get_view("Filter") is .Some(long) { filter = long.to_owned() }
+    if dict.get_view("F") is .Some(short) { filter = short.to_owned() }
+    if filter is .Array(items) { filter = if items.is_empty() { .Null } else { items[0].clone() } }
+    let end = if filter.is_name("DCT") || filter.is_name("DCTDecode") { std.num.min(std.bytes.find(data, from, data.len(), b"\xff\xd9") + 2, data.len()) }
+        else if filter.is_name("A85") || filter.is_name("ASCII85Decode") { std.num.min(std.bytes.find(data, from, data.len(), b"~>") + 2, data.len()) }
+        else if filter.is_name("AHx") || filter.is_name("ASCIIHexDecode") { std.num.min(std.bytes.find_byte(data, from, data.len(), '>') + 1, data.len()) }
+        else { from }
+    c.at = image_end(data, end, words)
+    c.image = InlineImage { dict, from, to: std.num.max(end, std.num.min(c.at, data.len())) }
+}
+
+/// Behind the first ` EI ` that plain text and a known operator follow: the bytes of an image can hold an `EI` too.
+priv fn image_end(data: [u8], from: u64, words: Words) -> u64 {
+    let at = from
+    let last: Option<u64> = .None
+    while at + 2 < data.len() {
+        if data[at] != 'E' || data[at + 1] != 'I' || !(data[at + 2] == ' ' || data[at + 2] == '\n' || data[at + 2] == '\r') { at += 1; continue }
+        let next = at + 3
+        last = .Some(next)
+        let printable = true
+        for i in next..std.num.min(next + 15, data.len()) {
+            let b = data[i]
+            if b == 0 && peek(data, i + 1) != 0 { continue }
+            if b != '\n' && b != '\r' && (b < ' ' || b > 0x7f) { printable = false }
+        }
+        if next >= data.len() || (printable && operator_follows(data[next..std.num.min(next + 75, data.len())], words)) { return next }
+        at += 2
+    }
+    if at + 2 == data.len() && starts_at(data, at, b"EI") { return data.len() }
+    last ?? data.len()
+}
+
+/// Whether the text goes on with operands and an operator that takes that many.
+priv fn operator_follows(data: [u8], words: Words) -> bool {
+    let at: u64 = 0
+    let count: u64 = 0
+    while at < data.len() {
+        let b = data[at]
+        if is_space(b) || b == '%' { skip_space(data, mut at); continue }
+        if is_digit(b) || b == '-' || b == '+' || b == '.' {
+            let _ = scan_number(data, mut at) catch { BadSyntax {} => return false }
+            count += 1
+            continue
+        }
+        if CLASS[b.to_u64()] == 2 {
+            if b == '(' { skip_string(data, mut at) } else if b == '<' && peek(data, at + 1) != '<' { skip_hex(data, mut at) }
+            else if b == '/' { let _ = scan_name(data, mut at) } else { return false }
+            count += 1
+            continue
+        }
+        let row = words.next(data, mut at) catch { BadSyntax {} => return false }
+        if row == 0 || row == NO_OPERATOR { return false }
+        let found = ROWS[row.to_u64() - 1]
+        if found.operands.to_u64() == count || (found.any && count <= found.operands.to_u64()) { return true }
+        count = 0
+    }
+    false
+}
+
+fn Content.is_number(c: Content, i: u64) -> bool { i < c.args.len() && c.args[i].kind == .Number }
+
+@inline
+fn Content.all_numbers(c: Content) -> bool {
+    for operand in c.args { if operand.kind != .Number { return false } }
+    !c.args.is_empty()
+}
+
+fn Content.has_dictionary(c: Content) -> bool {
+    for operand in c.args { if operand.kind == .Dictionary { return true } }
+    false
+}
+
+/// Operand `i` when it is a name.
+fn Content.name(c: Content, data: [u8], i: u64) -> Option<str> {
+    if i >= c.args.len() || c.args[i].kind != .Name { return .None }
+    let at = c.args[i].from
+    .Some(scan_name(data, mut at))
+}
+
+fn Content.values(c: Content) -> Vec<f64> { [operand.value for operand in c.args if operand.kind == .Number] }

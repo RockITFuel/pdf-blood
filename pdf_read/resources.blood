@@ -1,0 +1,194 @@
+/// What the operators name: forms, fonts, colour spaces, graphics states. Each is read once per document.
+namespace pdf.read
+
+/// A resource dictionary and what was found in it, by name.
+struct Scope {
+    dict: pdf.object.Dict
+    spaces: Map<str, u32>
+    fonts: Map<str, u32>
+    states: Map<str, GraphicsState>
+    objects: Map<str, Drawn>
+    layers: Map<str, Vec<u32>>
+}
+
+struct Resources {
+    words: Words
+    scopes: Vec<Scope>
+    scope_of_page: Map<u64, u32>
+    spaces: Vec<Space>
+    fonts: Vec<FontEntry>
+    /// By the object a font stands in, and by all that makes two fonts the same to pdf.js.
+    font_of_object: Map<u32, u32>
+    font_of_key: Map<Vec<u8>, u32>
+    forms: Vec<Form>
+    form_of_object: Map<u32, u32>
+}
+
+/// What `/Name Do` draws.
+@derive(Copy)
+enum Drawn {
+    Nothing
+    Form(u32)
+    /// One pixel: larger images are left out. `solid` for a mask that is all paint.
+    Pixel { object: u32, solid: bool, masked: bool }
+}
+
+struct Form {
+    data: Vec<u8>
+    matrix: Option<[f64; 6]>
+    /// `None` when it has no resources of its own: then it uses those of the place it is drawn from.
+    scope: Option<u32>
+    group: bool
+    layers: Option<Vec<u32>>
+    /// It is being drawn: a form in itself ends there.
+    open: bool
+}
+
+@derive(Copy)
+struct GraphicsState { emits: bool, width: Option<f64>, font: Option<u32>, mask: Option<u32> }
+
+fn Resources.new() -> Resources {
+    Resources {
+        words: Words.new(), scopes: [], scope_of_page: Map.new<u64, u32>(), spaces: device_spaces(), fonts: builtin_fonts(),
+        font_of_object: Map.new<u32, u32>(), font_of_key: Map.new<Vec<u8>, u32>(), forms: [], form_of_object: Map.new<u32, u32>(),
+    }
+}
+
+fn Document.add_scope(mut d: Document, move dict: pdf.object.Dict) -> u32 {
+    d.resources.scopes.push(Scope {
+        dict: move dict, spaces: Map.new<str, u32>(), fonts: Map.new<str, u32>(), states: Map.new<str, GraphicsState>(),
+        objects: Map.new<str, Drawn>(), layers: Map.new<str, Vec<u32>>(),
+    })
+    (d.resources.scopes.len() - 1).to_u32()
+}
+
+fn Document.page_scope(mut d: Document, page: u64) -> u32 {
+    if d.resources.scope_of_page.get_view(page) is .Some(known) { return known.to_owned() }
+    let scope = d.add_scope(d.pages[page].resources.clone())
+    d.resources.scope_of_page.insert(page, scope)
+    scope
+}
+
+/// The raw value of `name` among the resources of one kind.
+fn Document.named(mut d: Document, scope: u32, kind: str, name: str) -> pdf.object.Object {
+    let raw = pdf.object.Object.Null
+    if d.resources.scopes[scope.to_u64()].dict.get_view(kind) is .Some(found) { raw = found.to_owned() }
+    let .Dictionary(all) = d.resolve(raw) else { return .Null }
+    if all.get_view(name) is .Some(value) { value.to_owned() } else { .Null }
+}
+
+fn Document.space_named(mut d: Document, scope: u32, name: str) -> u32 {
+    if d.resources.scopes[scope.to_u64()].spaces.get_view(name) is .Some(known) { return known.to_owned() }
+    let space = d.space(pdf.object.Object.name(name), scope)
+    d.resources.scopes[scope.to_u64()].spaces.insert(name.clone(), space)
+    space
+}
+
+fn Document.has_pattern(mut d: Document, scope: u32, name: str) -> bool {
+    let raw = d.named(scope, "Pattern", name)
+    let .Dictionary(dict) = d.resolve(raw) else { return false }
+    let kind = d.whole(dict, "PatternType") ?? 0
+    kind == 1 || kind == 2
+}
+
+fn Document.has_shading(mut d: Document, scope: u32, name: str) -> bool {
+    let raw = d.named(scope, "Shading", name)
+    let .Dictionary(dict) = d.resolve(raw) else { return false }
+    let kind = d.whole(dict, "ShadingType") ?? 0
+    kind >= 1 && kind <= 7
+}
+
+fn Document.layers_named(mut d: Document, scope: u32, name: str) -> Vec<u32> {
+    if d.resources.scopes[scope.to_u64()].layers.get_view(name) is .Some(known) { return known.to_owned() }
+    let raw = d.named(scope, "Properties", name)
+    let found = d.layers_of(raw)
+    d.resources.scopes[scope.to_u64()].layers.insert(name.clone(), found.clone())
+    found
+}
+
+/// The optional content groups a value stands for: one, or those of a membership dictionary. An expression gives none.
+fn Document.layers_of(mut d: Document, value: pdf.object.Object) -> Vec<u32> {
+    let .Dictionary(dict) = d.resolve(value) else { return [] }
+    let kind = d.name(dict, "Type") ?? ""
+    if kind == "OCG" { return if value is .Ref { number, .. } { [number] } else { [] } }
+    if kind != "OCMD" { return [] }
+    if d.array(dict, "VE") is .Some(expression) { if !expression.is_empty() { return [] } }
+    let groups: Vec<u32> = []
+    if d.array(dict, "OCGs") is .Some(items) { for item in items { if item is .Ref { number, .. } { groups.push(number) } } }
+    else if dict.get_view("OCGs") is .Some(.Ref { number, .. }) { groups.push(number) }
+    groups
+}
+
+fn Document.object_named(mut d: Document, scope: u32, name: str) -> Drawn {
+    if d.resources.scopes[scope.to_u64()].objects.get_view(name) is .Some(known) { return known.to_owned() }
+    let raw = d.named(scope, "XObject", name)
+    let found: Drawn = .Nothing
+    if raw is .Ref { number, .. } {
+        if d.stream(number) is .Some(span) {
+            let kind = d.name(span.dict, "Subtype") ?? ""
+            if kind == "Form" { found = .Form(d.form(number, span)) }
+            if kind == "Image" { found = d.pixel(number, span) }
+        }
+    }
+    d.resources.scopes[scope.to_u64()].objects.insert(name.clone(), found)
+    found
+}
+
+fn Document.form(mut d: Document, number: u32, span: Span) -> u32 {
+    if d.resources.form_of_object.get_view(number) is .Some(known) { return known.to_owned() }
+    let scope: Option<u32> = if d.dict(span.dict, "Resources") is .Some(own) { .Some(d.add_scope(own.clone())) } else { .None }
+    let layers: Option<Vec<u32>> = if span.dict.get_view("OC") is .Some(value) { .Some(d.layers_of(value)) } else { .None }
+    let matrix: Option<[f64; 6]> = if d.numbers(span.dict, "Matrix", 6) is .Some(m) { .Some([m[0], m[1], m[2], m[3], m[4], m[5]]) } else { .None }
+    let group = d.dict(span.dict, "Group").is_some()
+    let data = d.unpack(span) ?? []
+    let form = d.resources.forms.len().to_u32()
+    d.resources.forms.push(Form { data, matrix, scope, group, layers, open: false })
+    d.resources.form_of_object.insert(number, form)
+    form
+}
+
+priv fn Document.pixel(mut d: Document, number: u32, span: Span) -> Drawn {
+    let width = d.first_of(span.dict, "W", "Width").as_number() ?? 0.0
+    let height = d.first_of(span.dict, "H", "Height").as_number() ?? 0.0
+    if width * height > 1.0 || width <= 0.0 || height <= 0.0 { return .Nothing }
+    .Pixel { object: number, solid: d.is_solid(span.dict, d.unpack(span) ?? []), masked: span.dict.has("SMask") || span.dict.has("Mask") }
+}
+
+/// Of a mask of one pixel, whether it paints.
+fn Document.is_solid(mut d: Document, dict: pdf.object.Dict, data: [u8]) -> bool {
+    let .Bool(true) = d.first_of(dict, "IM", "ImageMask") else { return false }
+    let turned = if d.first_of(dict, "D", "Decode") is .Array(items) { !items.is_empty() && items[0].as_number() == Option<f64>.Some(1.0) } else { false }
+    let one = !data.is_empty() && data[0] >= 128
+    one == turned
+}
+
+fn Document.state_named(mut d: Document, scope: u32, name: str) -> GraphicsState {
+    if d.resources.scopes[scope.to_u64()].states.get_view(name) is .Some(known) { return known.to_owned() }
+    let found = GraphicsState { emits: false, width: .None, font: .None, mask: .None }
+    let raw = d.named(scope, "ExtGState", name)
+    if d.resolve(raw) is .Dictionary(dict) {
+        for i in 0..dict.keys.len() {
+            let value = d.resolve(dict.values[i])
+            match dict.keys[i] {
+                "LW" => if value.as_number() is .Some(width) { found.width = .Some(width.abs()); found.emits = true },
+                "LC" | "LJ" | "ML" | "D" | "RI" | "FL" | "CA" | "ca" | "BM" | "TR" | "TR2" => found.emits = true,
+                "Font" => if value is .Array(items) { if !items.is_empty() { found.font = .Some(d.font_of(items[0], scope, "")); found.emits = true } },
+                "SMask" => if value is .Dictionary(mask) {
+                    found.emits = true
+                    if mask.get_view("G") is .Some(.Ref { number, .. }) { if d.stream(number) is .Some(span) { found.mask = .Some(d.form(number, span)) } }
+                } else if value.is_name("None") { found.emits = true },
+                _ => {},
+            }
+        }
+    }
+    d.resources.scopes[scope.to_u64()].states.insert(name.clone(), found)
+    found
+}
+
+/// The size a graphics state sets its font in.
+fn Document.state_font_size(mut d: Document, scope: u32, name: str) -> f64 {
+    let raw = d.named(scope, "ExtGState", name)
+    let .Dictionary(dict) = d.resolve(raw) else { return 0.0 }
+    let .Some(items) = d.array(dict, "Font") else { return 0.0 }
+    if items.len() < 2 { 0.0 } else { d.resolve(items[1]).as_number() ?? 0.0 }
+}

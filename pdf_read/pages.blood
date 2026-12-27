@@ -1,0 +1,129 @@
+/// Opening a document and finding its pages.
+namespace pdf.read
+
+pub struct Page {
+    /// What is shown of the page: its crop box within its media box, as `[left, bottom, right, top]` in points.
+    pub view: [f64; 4]
+    /// Clockwise: 0, 90, 180 or 270.
+    pub rotate: u32
+    priv dict: pdf.object.Dict
+    priv resources: pdf.object.Dict
+}
+
+pub fn Page.width(p: Page) -> f64 { if p.rotate % 180 == 0 { p.view[2] - p.view[0] } else { p.view[3] - p.view[1] } }
+
+pub fn Page.height(p: Page) -> f64 { if p.rotate % 180 == 0 { p.view[3] - p.view[1] } else { p.view[2] - p.view[0] } }
+
+/// What a page takes over from the nodes above it.
+priv struct Inherited { media: Option<[f64; 4]>, crop: Option<[f64; 4]>, rotate: f64, resources: pdf.object.Dict, annotations: pdf.object.Object }
+
+/// A page tree of real files is two to four deep.
+priv const MAX_TREE_DEPTH: u64 = 64
+
+/// Opens a PDF. A file with damaged tables is searched for its objects; `repaired` says so.
+pub fn open(move data: Vec<u8>, limits: Limits = Limits {}) -> Document fails { Error } {
+    let start = std.bytes.find(data, 0, std.num.min(data.len(), 1024), b"%PDF-")
+    // Offsets count from the header, also when something was written before it.
+    if start > 0 && start < std.num.min(data.len(), 1024) { data = data[start..].to_vec() }
+    let first = last_startxref(data)
+    let d = Document {
+        data: move data, places: [], packs: Map.new<u32, Pack>(), trailer: pdf.object.Dict.new(), limits, unpack_left: limits.max_unpacked_bytes, operators: 0, exceeded: false, open_packs: 0, functions: 0,
+        misplaced: false, repaired: false, pages: [], resources: Resources.new(),
+    }
+    d.read_sections([first])
+    if !d.has_page_tree()? {
+        d.search()
+        if !d.has_page_tree()? { fail .NotPdf }
+    }
+    d.misplaced = false
+    d.find_pages(limits.max_pages)
+    if d.misplaced && !d.repaired {
+        d.search()
+        if !d.has_page_tree()? { fail .NotPdf }
+        d.find_pages(limits.max_pages)
+    }
+    if d.exceeded || d.pages.len() >= limits.max_pages { fail .TooLarge }
+    d
+}
+
+/// What was unpacked of the file so far, to compare with `Limits.max_unpacked_bytes`.
+pub fn Document.unpacked_bytes(d: Document) -> u64 { d.limits.max_unpacked_bytes - d.unpack_left }
+
+/// One operator more; false when the page has had its share.
+@inline
+fn Document.count_operator(mut d: Document) -> bool {
+    d.operators += 1
+    if d.operators <= d.limits.max_operators { return true }
+    d.exceeded = true
+    false
+}
+
+fn Document.has_page_tree(mut d: Document) -> bool fails { Error } {
+    let trailer = d.trailer.clone()
+    if d.dict(trailer, "Encrypt").is_some() { fail .Encrypted }
+    let .Some(root) = d.dict(trailer, "Root") else { return false }
+    d.dict(root, "Pages").is_some()
+}
+
+fn Document.find_pages(mut d: Document, limit: u64) {
+    d.pages.clear()
+    let trailer = d.trailer.clone()
+    let .Some(root) = d.dict(trailer, "Root") else { return }
+    let .Some(tree) = root.get_view("Pages") else { return }
+    let seen = Set.new<u32>()
+    d.walk(tree, Inherited { media: .None, crop: .None, rotate: 0.0, resources: pdf.object.Dict.new(), annotations: .Null }, mut seen, limit, 0)
+}
+
+fn Document.walk(mut d: Document, node: pdf.object.Object, above: Inherited, mut seen: Set<u32>, limit: u64, depth: u64) {
+    if depth > MAX_TREE_DEPTH || d.pages.len() >= limit { return }
+    if node is .Ref { number, .. } { if !seen.insert(number) { return } }
+    let .Dictionary(dict) = d.resolve(node) else { return }
+    let own = Inherited {
+        media: if d.box_of(dict, "MediaBox") is .Some(found) { .Some(found) } else { above.media },
+        crop: if d.box_of(dict, "CropBox") is .Some(found) { .Some(found) } else { above.crop },
+        rotate: d.number(dict, "Rotate") ?? above.rotate,
+        resources: above.resources.clone(),
+        annotations: if dict.has("Annots") { d.get(dict, "Annots") } else { above.annotations.clone() },
+    }
+    // Every kind of resource comes from the nearest node that names it.
+    if d.dict(dict, "Resources") is .Some(nearest) { for i in 0..nearest.keys.len() { own.resources.set(nearest.keys[i], nearest.values[i].clone()) } }
+    if !d.get(dict, "Type").is_name("Page") && dict.has("Kids") {
+        let .Some(kids) = d.array(dict, "Kids") else { return }
+        for kid in kids { d.walk(kid, own, mut seen, limit, depth + 1) }
+        return
+    }
+    let media = own.media ?? [0.0, 0.0, 612.0, 792.0]
+    let crop = own.crop ?? media
+    let view = [std.f64.max(crop[0], media[0]), std.f64.max(crop[1], media[1]), std.f64.min(crop[2], media[2]), std.f64.min(crop[3], media[3])]
+    if view[2] <= view[0] || view[3] <= view[1] { view = media }
+    let turn = own.rotate.rem_euclid(360.0)
+    let page = dict.clone()
+    page.set("Annots", own.annotations.clone())
+    d.pages.push(Page { view, rotate: if turn == 90.0 || turn == 180.0 || turn == 270.0 { turn.to_u32() } else { 0 }, dict: page, resources: own.resources })
+}
+
+/// With its corners in order; `None` when it has no size.
+fn Document.box_of(mut d: Document, dict: pdf.object.Dict, key: str) -> Option<[f64; 4]> {
+    let .Some(n) = d.numbers(dict, key, 4) else { return .None }
+    let found = [std.f64.min(n[0], n[2]), std.f64.min(n[1], n[3]), std.f64.max(n[0], n[2]), std.f64.max(n[1], n[3])]
+    if found[2] > found[0] && found[3] > found[1] { .Some(found) } else { .None }
+}
+
+/// The operators of a page. Its parts are one text: an operator may begin in one and end in the next.
+fn Document.page_content(mut d: Document, page: u64) -> Vec<u8> {
+    let dict = d.pages[page].dict.clone()
+    let .Some(contents) = dict.get_view("Contents") else { return [] }
+    if contents is .Ref { number, .. } { if d.stream_bytes(number) is .Some(bytes) { return bytes.clone() } }
+    let .Array(parts) = d.resolve(contents) else { return [] }
+    let out: Vec<u8> = []
+    for part in parts {
+        let .Ref { number, .. } = part else { continue }
+        if move d.stream_bytes(number) is .Some(bytes) {
+            // A page can name one part a million times, and a part without a filter is not counted when it is unpacked.
+            if bytes.len() > d.limits.max_unpacked_bytes - std.num.min(out.len(), d.limits.max_unpacked_bytes) { d.exceeded = true; return [] }
+            out.append_copy(bytes)
+            out.push('\n')
+        }
+    }
+    out
+}

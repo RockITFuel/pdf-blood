@@ -1,0 +1,85 @@
+/// A table over as many pages as it takes, its header on each.
+namespace pdf.write
+
+@derive(Copy, Eq, Show)
+pub enum Align { Left, Right, Centre }
+
+pub struct Column { title: str, width: f64, align: Align = .Left }
+
+pub struct Table {
+    columns: Vec<Column>
+    rows: Vec<Vec<str>>
+    size: f64 = 9.0
+    row_height: f64 = 16.0
+    /// Between the text of a cell and its sides.
+    padding: f64 = 4.0
+    face: Typeface = .Helvetica
+    header_face: Typeface = .HelveticaBold
+    header_fill: Option<Colour> = .None
+    /// Around each cell.
+    grid: Option<LineStyle> = .None
+}
+
+/// Draws the table with its top left at `(x, y)` on `page`, and goes on at the top of new pages of the same size above
+/// `margin`. Gives the last page, and where the table ends on it.
+pub fn Document.table(mut d: Document, page: Page, x: f64, y: f64, margin: f64, table: Table) -> (Page, f64) {
+    let on = page
+    let top = y
+    let header: Vec<str> = [column.title.clone() for column in table.columns]
+    d.row(on, x, top, table, header, true)
+    top -= table.row_height
+    for i in 0..table.rows.len() {
+        // A page that cannot hold the header and one row would go on forever: such a row is drawn over the margin.
+        let height = d.drafts[on.index].height
+        if top - table.row_height < margin && height - 2.0 * margin >= 2.0 * table.row_height {
+            let width = d.drafts[on.index].width
+            on = d.add_page(width, height)
+            top = height - margin
+            d.row(on, x, top, table, header, true)
+            top -= table.row_height
+        }
+        d.row(on, x, top, table, table.rows[i], false)
+        top -= table.row_height
+    }
+    (on, top)
+}
+
+priv fn Document.row(mut d: Document, page: Page, x: f64, top: f64, table: Table, cells: [str], header: bool) {
+    let left = x
+    let bottom = top - table.row_height
+    let face = if header { table.header_face } else { table.face }
+    for i in 0..table.columns.len() {
+        let width = table.columns[i].width
+        d.rectangle(page, Rectangle { x: left, y: bottom, width, height: table.row_height }, if header { table.header_fill } else { .None }, table.grid)
+        if i < cells.len() {
+            let room = width - 2.0 * table.padding
+            let text = fit(cells[i], face, table.size, room)
+            let spare = std.f64.max(room - text_width(text, face, table.size), 0.0)
+            let indent = match table.columns[i].align { .Left => 0.0, .Right => spare, .Centre => spare / 2.0 }
+            // Letters with a tail reach a fifth of their size under the line, so this looks centred.
+            let base = bottom + (table.row_height - table.size) / 2.0 + table.size * 0.2
+            if !text.is_empty() { d.text(page, text, TextStyle { x: left + table.padding + indent, y: base, size: table.size, face }) }
+        }
+        left += width
+    }
+}
+
+/// On one line and within `room` points, cut with `…` when it is longer.
+pub fn fit(text: str, face: Typeface, size: f64, room: f64) -> str {
+    let line: str = ""
+    for word in text.replace("\n", " ").replace("\r", " ").replace("\t", " ").split(" ") {
+        if word.is_empty() { continue }
+        if !line.is_empty() { line.push(" ") }
+        line.push(word)
+    }
+    if text_width(line, face, size) <= room { return line }
+    let left = room - text_width("…", face, size)
+    let out: str = ""
+    for c in line.chars() {
+        let next = std.text.from_scalar(c)
+        left -= text_width(next, face, size)
+        if left < 0.0 { break }
+        out.push(next)
+    }
+    if room <= 0.0 { "" } else { "${out.trim()}…" }
+}

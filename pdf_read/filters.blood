@@ -1,0 +1,199 @@
+/// The filters a content stream, font or table can stand in. As in pdf.js, damage ends the data: what was read before it stays.
+namespace pdf.read
+
+priv const MAX_BLOCKS: u64 = 100_000_000
+
+/// `None` for an image format, which holds no operators and no text.
+priv fn apply_filter(name: str, input: [u8], parms: pdf.object.Dict, limit: u64) -> Option<Vec<u8>> {
+    match name {
+        "FlateDecode" | "Fl" => .Some(undo_predictor(inflate(input, limit), parms)),
+        "LZWDecode" | "LZW" => .Some(undo_predictor(unpack_lzw(input, parameter(parms, "EarlyChange", 1), limit), parms)),
+        "ASCII85Decode" | "A85" => .Some(decode_ascii85(input)),
+        "ASCIIHexDecode" | "AHx" => {
+            // It ends at its `>` as a hex string does, but has no `<`.
+            let at: u64 = 0
+            let hex = std.bytes.Bytes.with_capacity(input.len() + 1)
+            hex.push_byte('<')
+            hex.push_bytes(input)
+            .Some(scan_hex(hex, mut at))
+        },
+        "RunLengthDecode" | "RL" => .Some(unpack_runs(input, limit)),
+        "DCTDecode" | "DCT" | "JPXDecode" | "JPX" | "CCITTFaxDecode" | "CCF" | "JBIG2Decode" => .None,
+        _ => .Some(input.to_vec()),
+    }
+}
+
+priv fn parameter(parms: pdf.object.Dict, key: str, otherwise: u64) -> u64 {
+    let .Some(value) = parms.get_view(key) else { return otherwise }
+    let .Some(whole) = value.as_whole() else { return otherwise }
+    if whole < 0 || whole > 1_000_000 { otherwise } else { whole.to_u64() }
+}
+
+/// The checksum at the end is not looked at: AutoCAD leaves it out.
+priv fn inflate(input: [u8], limit: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if input.len() < 2 { return out }
+    let header = input[0].to_u64() * 256 + input[1].to_u64()
+    if input[0] & 15 != 8 || header % 31 != 0 || input[1] & 0x20 != 0 { return out }
+    if inflate_up_to(input[2..], limit, mut out) { return out }
+    // Damaged: `std` then gives nothing back, but it does stop before the damage when it is asked for less. So the most it can
+    // give is searched for, first doubling and then halving the step.
+    let good: u64 = 0
+    let step: u64 = 4_096
+    while step < limit && inflate_up_to(input[2..], step, mut out) { good = step; step *= 2 }
+    let bad = std.num.min(step, limit)
+    while bad - good > 1 {
+        let middle = (good + bad) / 2
+        if inflate_up_to(input[2..], middle, mut out) { good = middle } else { bad = middle }
+    }
+    if !inflate_up_to(input[2..], good, mut out) { out.clear() }
+    out
+}
+
+/// At most `limit` bytes. False when the data is damaged before that; data that only ends too early is not.
+priv fn inflate_up_to(input: [u8], limit: u64, mut out: Vec<u8>) -> bool {
+    out.clear()
+    let options = std.compress.deflate.Options { max_out: limit, max_blocks: MAX_BLOCKS, size_hint: std.num.min(input.len() * 4, limit) }
+    (try std.compress.deflate.inflate_prefix_into(input, options, std.compress.deflate.WINDOW, mut out)).is_ok()
+}
+
+priv fn undo_predictor(move data: Vec<u8>, parms: pdf.object.Dict) -> Vec<u8> {
+    let predictor = parameter(parms, "Predictor", 1)
+    if predictor < 2 { return data }
+    let colors = std.num.max(parameter(parms, "Colors", 1), 1)
+    let bits = std.num.max(parameter(parms, "BitsPerComponent", 8), 1)
+    let row = (std.num.max(parameter(parms, "Columns", 1), 1) * colors * bits + 7) / 8
+    let pixel = (colors * bits + 7) / 8
+    if predictor == 2 {
+        if bits != 8 { return data }
+        for i in 0..data.len() { if i % row >= pixel { data[i] = data[i].wrapping_add(data[i - pixel]) } }
+        return data
+    }
+    undo_png(data, row, pixel)
+}
+
+/// One byte before each row says how the row was made smaller.
+priv fn undo_png(data: [u8], row: u64, pixel: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    let at: u64 = 0
+    while at + 1 < data.len() {
+        let kind = data[at]
+        let from = at + 1
+        let count = std.num.min(row, data.len() - from)
+        let line = out.len()
+        if kind > 4 { return out }
+        for i in 0..count {
+            let raw = data[from + i]
+            let left = if i >= pixel { out[line + i - pixel] } else { 0 }
+            let up = if line >= row { out[line + i - row] } else { 0 }
+            let corner = if i >= pixel && line >= row { out[line + i - row - pixel] } else { 0 }
+            out.push(raw.wrapping_add(match kind {
+                0 => 0,
+                1 => left,
+                2 => up,
+                3 => ((left.to_u32() + up.to_u32()) / 2).to_u8(),
+                _ => paeth(left, up, corner),
+            }))
+        }
+        at = from + count
+    }
+    out
+}
+
+priv fn paeth(left: u8, up: u8, corner: u8) -> u8 {
+    let guess = left.to_i32() + up.to_i32() - corner.to_i32()
+    let from_left = (guess - left.to_i32()).abs()
+    let from_up = (guess - up.to_i32()).abs()
+    let from_corner = (guess - corner.to_i32()).abs()
+    if from_left <= from_up && from_left <= from_corner { left } else if from_up <= from_corner { up } else { corner }
+}
+
+/// Each code is the place of an earlier piece of the output, so a table of places is enough.
+priv fn unpack_lzw(input: [u8], early: u64, limit: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let from: Vec<u64> = []
+    let size: Vec<u64> = []
+    let width: u64 = 9
+    let bits: u64 = 0
+    let held: u64 = 0
+    let previous: Option<(u64, u64)> = .None
+    for b in input {
+        bits = (bits << 8) | b.to_u64()
+        held += 8
+        if held < width { continue }
+        held -= width
+        let code = (bits >> held) & ((1 << width) - 1)
+        bits = bits & ((1 << held) - 1)
+        if code == 257 { return out }
+        if code == 256 {
+            from.clear()
+            size.clear()
+            width = 9
+            previous = .None
+            continue
+        }
+        let start = out.len()
+        if code < 256 { out.push(code.to_u8()) }
+        else if code - 258 < from.len() {
+            for i in 0..size[code - 258] { out.push(out[from[code - 258] + i]) }
+        } else {
+            // The piece that is being made just now: the previous one and its own first byte.
+            let .Some((place, count)) = previous else { return out }
+            if code - 258 != from.len() { return out }
+            for i in 0..count { out.push(out[place + i]) }
+            out.push(out[place])
+        }
+        if out.len() > limit { return out }
+        if previous is .Some((place, count)) {
+            if from.len() < 4096 - 258 {
+                from.push(place)
+                size.push(count + 1)
+            }
+        }
+        previous = .Some((start, out.len() - start))
+        let next = from.len() + 258 + early
+        width = if next >= 2048 { 12 } else if next >= 1024 { 11 } else if next >= 512 { 10 } else { 9 }
+    }
+    out
+}
+
+priv fn decode_ascii85(input: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(input.len() * 4 / 5 + 4)
+    let value: u64 = 0
+    let count: u64 = 0
+    for b in input {
+        if is_space(b) { continue }
+        if b == '~' { break }
+        if b == 'z' && count == 0 { for _ in 0..4 { out.push(0) }; continue }
+        if b < '!' || b > 'u' { break }
+        value = value * 85 + (b - '!').to_u64()
+        count += 1
+        if count < 5 { continue }
+        for i in 0..4 { out.push(((value >> (24 - i * 8)) & 255).to_u8()) }
+        value = 0
+        count = 0
+    }
+    if count > 1 {
+        for _ in count..5 { value = value * 85 + 84 }
+        for i in 0..count - 1 { out.push(((value >> (24 - i * 8)) & 255).to_u8()) }
+    }
+    out
+}
+
+priv fn unpack_runs(input: [u8], limit: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at + 1 < input.len() && input[at] != 128 && out.len() < limit {
+        let count = input[at].to_u64()
+        at += 1
+        if count < 128 {
+            let end = std.num.min(at + count + 1, input.len())
+            for i in at..end { out.push(input[i]) }
+            at = end
+        } else {
+            for _ in 0..257 - count { out.push(input[at]) }
+            at += 1
+        }
+    }
+    out
+}

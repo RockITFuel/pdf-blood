@@ -1,0 +1,54 @@
+/// The writer.
+namespace pdf.write
+
+test "an empty document gets a page, and its table leads to every object" {
+    let file = Document.new().save()
+    let text = std.text.from_utf8_lossy(file)
+    assert text.starts_with("%PDF-1.7\n")
+    assert text.contains("/MediaBox [0 0 612 792]")
+    assert text.ends_with("%%EOF\n")
+    let table = std.bytes.find(file, 0, file.len(), b"xref\n")
+    // Three objects: the tree, the page and the catalog.
+    for i in 0u64..3 {
+        let row = std.text.from_utf8_lossy(file[table + 29 + i * 20..table + 39 + i * 20])
+        let at = std.num.parse_u64(row)?
+        assert std.bytes.eq(file[at..at + 7], std.bytes.of_str("${i + 1} 0 obj"))
+    }
+}
+
+test "the same document is the same file" {
+    let d = Document.new()
+    let page = d.add_page(100.0, 100.0)
+    d.text(page, "één", TextStyle { x: 1.0, y: 2.0, size: 9.0 })
+    assert d.save() == d.save()
+}
+
+test "dates" {
+    assert date_text(0) == "D:19700101000000Z"
+    assert date_text(951_782_399) == "D:20000228235959Z"
+    assert date_text(951_782_400) == "D:20000229000000Z"
+    assert date_text(1_767_225_600) == "D:20260101000000Z"
+}
+
+test "text is cut to its room" {
+    assert text_width("Hi", .Helvetica, 10.0) == 9.44
+    assert text_width("Hi", .Courier, 10.0) == 12.0
+    assert fit("two\n words ", .Helvetica, 10.0, 100.0) == "two words"
+    let cut = fit("a long description", .Helvetica, 10.0, 40.0)
+    assert cut.ends_with("…")
+    assert text_width(cut, .Helvetica, 10.0) <= 40.0
+    assert fit("x", .Helvetica, 10.0, 0.0) == ""
+}
+
+test "a table goes on over pages, also when a page has no room" {
+    let d = Document.new()
+    let table = Table { columns: [Column { title: "A", width: 50.0 }], rows: [["$i"] for i in 0u64..10] }
+    let (last, y) = d.table(d.add_page(100.0, 100.0), 10.0, 90.0, 10.0, table)
+    // A header and four rows fit on each page.
+    assert d.page_count() == 3
+    assert y == 90.0 - 3.0 * 16.0
+    assert last != d.add_page(1.0, 1.0)
+    let small = Document.new()
+    let _ = small.table(small.add_page(20.0, 20.0), 0.0, 20.0, 10.0, table)
+    assert small.page_count() == 1
+}

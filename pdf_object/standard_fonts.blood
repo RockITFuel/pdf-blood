@@ -1,0 +1,60 @@
+/// The fonts every PDF reader has, how wide their glyphs are, and the encodings that name glyphs.
+namespace pdf.object
+
+@derive(Copy, Eq, Show)
+pub enum Encoding { Standard, WinAnsi, MacRoman, MacExpert, Expert, Symbol, Dingbats }
+
+/// The glyph name at a code below 256; empty when there is none.
+pub fn Encoding.glyph(e: Encoding, code: u64) -> str {
+    match e {
+        .Standard => STANDARD_ENCODING[code].clone(),
+        .WinAnsi => WIN_ANSI_ENCODING[code].clone(),
+        .MacRoman => MAC_ROMAN_ENCODING[code].clone(),
+        .MacExpert => MAC_EXPERT_ENCODING[code].clone(),
+        .Expert => EXPERT_ENCODING[code].clone(),
+        .Symbol => SYMBOL_ENCODING[code].clone(),
+        .Dingbats => DINGBATS_ENCODING[code].clone(),
+    }
+}
+
+/// The number of a standard font, by any of the names it goes by: `Arial` is Helvetica.
+pub fn standard_font(name: str) -> Option<u64> {
+    let plain = name.replace(",", "-").replace("_", "-").replace(" ", "")
+    let .Some(i) = find_name(STANDARD_ALIAS_NAMES, STANDARD_ALIAS_STARTS, plain) else { return .None }
+    .Some(STANDARD_ALIAS_VALUES[i].to_u64())
+}
+
+/// The width of a glyph in thousandths of the font size, or `None` when the font does not have it.
+pub fn standard_width(font: u64, glyph: str) -> Option<f64> {
+    // Courier, the first, has one width.
+    if font == 0 { return .Some(600.0) }
+    let key = std.bytes.Bytes.new()
+    key.push_byte(if font < 10 { '0' + font.to_u8() } else { 'a' + (font - 10).to_u8() })
+    key.push_str(glyph)
+    let .Some(i) = find_name(WIDTH_NAMES, WIDTH_STARTS, key) else { return .None }
+    .Some(WIDTH_VALUES[i].to_f64())
+}
+
+/// The standard font whose widths a font without widths gets: itself, or the one that looks like it.
+pub fn stand_in(name: str) -> u64 {
+    if standard_font(name) is .Some(font) { return font }
+    let family = name[0..name.find("-") ?? name.len()].clone()
+    let serif = find_name(SERIF_NAMES, SERIF_STARTS, family).is_some() || std.text.lower(family).contains("serif")
+    // Times-Roman and Helvetica.
+    if serif { 6 } else { 1 }
+}
+
+/// The place of `name` in a sorted table: names in one text, and where each starts.
+pub fn find_name(names: [u8], starts: [u16], name: [u8]) -> Option<u64> {
+    let low: u64 = 0
+    let high = starts.len() - 1
+    while low < high {
+        let middle = (low + high) / 2
+        match std.bytes.cmp(names[starts[middle].to_u64()..starts[middle + 1].to_u64()], name) {
+            .Less => low = middle + 1,
+            .Greater => high = middle,
+            .Equal => return .Some(middle),
+        }
+    }
+    .None
+}

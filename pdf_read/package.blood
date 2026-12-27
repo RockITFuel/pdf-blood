@@ -1,0 +1,7 @@
+/// Reads a PDF from bytes: its pages, the text on them and the paths drawn on them. Pure: no file, no network, no C.
+Package {
+    name: "pdf.read"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "pdf.object" }]
+}

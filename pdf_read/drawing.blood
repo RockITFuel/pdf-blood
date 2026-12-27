@@ -1,0 +1,149 @@
+/// What is drawn on a page, in order: each piece with its place in pdf.js's operator list.
+namespace pdf.read
+
+@derive(Copy, Eq, Show)
+pub enum Paint { Stroke, CloseStroke, Fill, EvenOddFill, FillStroke, EvenOddFillStroke, CloseFillStroke, CloseEvenOddFillStroke, Nothing }
+
+@derive(Copy, Eq)
+pub enum Step {
+    Save
+    Restore
+    Transform([f64; 6])
+    /// A form, with its own matrix when it has one.
+    FormBegin(Option<[f32; 6]>)
+    FormEnd
+    /// Colours are `0xRRGGBB`.
+    FillColour(u32)
+    StrokeColour(u32)
+    LineWidth(f64)
+    /// Its name is `Document.font_name`.
+    Font(u32)
+    /// Its points are `Drawing.points(from, to)`. `index` is the place of the operator in pdf.js's list for the page.
+    Path { paint: Paint, from: u64, to: u64, index: u32 }
+    /// Marked content begins; the layers it is in are `Drawing.layers(at)`.
+    MarkedBegin { at: u32 }
+    MarkedEnd
+}
+
+/// In columns: a large drawing has millions of steps.
+pub struct Drawing {
+    priv kinds: Vec<u8>
+    priv ints: Vec<u32>
+    priv points: Vec<f32>
+    priv numbers: Vec<f64>
+    /// Object numbers of optional content groups.
+    priv layers: Vec<Vec<u32>>
+    /// As many as pdf.js's operator list has.
+    pub operators: u32
+}
+
+/// Where a reader is in a `Drawing`. Starts as `Cursor.new()`.
+@derive(Copy)
+pub struct Cursor { priv kind: u64 = 0, priv int: u64 = 0, priv number: u64 = 0, priv point: u64 = 0 }
+
+pub fn Cursor.new() -> Cursor { Cursor {} }
+
+priv const SAVE: u8 = 0
+priv const RESTORE: u8 = 1
+priv const TRANSFORM: u8 = 2
+priv const FORM_BEGIN: u8 = 3
+priv const FORM_BEGIN_PLAIN: u8 = 4
+priv const FORM_END: u8 = 5
+priv const FILL_COLOUR: u8 = 6
+priv const STROKE_COLOUR: u8 = 7
+priv const LINE_WIDTH: u8 = 8
+priv const FONT: u8 = 9
+priv const MARKED_BEGIN: u8 = 10
+priv const MARKED_END: u8 = 11
+/// And from here a path, one code per `Paint`.
+priv const PATH: u8 = 12
+
+/// The first number of a piece of a path, as in pdf.js (`DrawOPS`): then come its points.
+pub const MOVE: f32 = 0.0
+pub const LINE: f32 = 1.0
+pub const CURVE: f32 = 2.0
+pub const CLOSE: f32 = 4.0
+
+pub fn Drawing.new() -> Drawing { Drawing { kinds: [], ints: [], points: [], numbers: [], layers: [], operators: 0 } }
+
+pub fn Drawing.points(d: Drawing, from: u64, to: u64) -> [f32] from { d } { d.points[from..to] }
+
+pub fn Drawing.layers(d: Drawing, at: u32) -> [u32] from { d } { d.layers[at.to_u64()] }
+
+pub fn Drawing.next(d: Drawing, mut c: Cursor) -> Option<Step> {
+    if c.kind >= d.kinds.len() { return .None }
+    let kind = d.kinds[c.kind]
+    c.kind += 1
+    .Some(match kind {
+        0 => .Save,
+        1 => .Restore,
+        2 => .Transform(d.six(mut c)),
+        3 => { let m = d.six(mut c); .FormBegin(.Some([m[0].to_f32(), m[1].to_f32(), m[2].to_f32(), m[3].to_f32(), m[4].to_f32(), m[5].to_f32()])) },
+        4 => .FormBegin(.None),
+        5 => .FormEnd,
+        6 => .FillColour(d.int(mut c)),
+        7 => .StrokeColour(d.int(mut c)),
+        8 => { c.number += 1; .LineWidth(d.numbers[c.number - 1]) },
+        9 => .Font(d.int(mut c)),
+        10 => .MarkedBegin { at: d.int(mut c) },
+        11 => .MarkedEnd,
+        _ => {
+            let from = c.point
+            c.point += d.int(mut c).to_u64()
+            .Path { paint: paint_of(kind - PATH), from, to: c.point, index: d.int(mut c) }
+        },
+    })
+}
+
+priv fn paint_of(code: u8) -> Paint {
+    match code {
+        0 => .Stroke, 1 => .CloseStroke, 2 => .Fill, 3 => .EvenOddFill, 4 => .FillStroke, 5 => .EvenOddFillStroke, 6 => .CloseFillStroke,
+        7 => .CloseEvenOddFillStroke, _ => .Nothing,
+    }
+}
+
+priv fn Drawing.int(d: Drawing, mut c: Cursor) -> u32 { c.int += 1; d.ints[c.int - 1] }
+
+priv fn Drawing.six(d: Drawing, mut c: Cursor) -> [f64; 6] {
+    let n = c.number
+    c.number += 6
+    [d.numbers[n], d.numbers[n + 1], d.numbers[n + 2], d.numbers[n + 3], d.numbers[n + 4], d.numbers[n + 5]]
+}
+
+// How the scanner writes them.
+
+fn Drawing.save(mut d: Drawing) { d.kinds.push(SAVE) }
+
+fn Drawing.restore(mut d: Drawing) { d.kinds.push(RESTORE) }
+
+fn Drawing.transform(mut d: Drawing, m: [f64]) { d.kinds.push(TRANSFORM); for value in m { d.numbers.push(value) } }
+
+fn Drawing.form_begin(mut d: Drawing, matrix: Option<[f64; 6]>) {
+    if matrix is .Some(m) { d.kinds.push(FORM_BEGIN); for value in m { d.numbers.push(value) } } else { d.kinds.push(FORM_BEGIN_PLAIN) }
+}
+
+fn Drawing.form_end(mut d: Drawing) { d.kinds.push(FORM_END) }
+
+fn Drawing.colour(mut d: Drawing, fill: bool, colour: u32) { d.kinds.push(if fill { FILL_COLOUR } else { STROKE_COLOUR }); d.ints.push(colour) }
+
+fn Drawing.line_width(mut d: Drawing, width: f64) { d.kinds.push(LINE_WIDTH); d.numbers.push(width) }
+
+fn Drawing.font(mut d: Drawing, font: u32) { d.kinds.push(FONT); d.ints.push(font) }
+
+fn Drawing.marked_begin(mut d: Drawing, layers: [u32]) {
+    d.kinds.push(MARKED_BEGIN)
+    // Most marked content is in no layer: those share one empty list.
+    if d.layers.is_empty() { d.layers.push([]) }
+    if layers.is_empty() { d.ints.push(0); return }
+    d.ints.push(d.layers.len().to_u32())
+    d.layers.push(layers.to_vec())
+}
+
+fn Drawing.marked_end(mut d: Drawing) { d.kinds.push(MARKED_END) }
+
+fn Drawing.path(mut d: Drawing, paint: u8, points: Vec<f32>, index: u32) {
+    d.kinds.push(PATH + paint)
+    d.ints.push(points.len().to_u32())
+    d.ints.push(index)
+    d.points.append_copy(points)
+}

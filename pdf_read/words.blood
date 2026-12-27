@@ -1,0 +1,95 @@
+/// The operators of a content stream, and how many operands each takes. As `EvaluatorPreprocessor.opMap` in pdf.js.
+namespace pdf.read
+
+@derive(Copy, Eq, Show)
+enum Op {
+    End
+    /// The state of the pen, of clipping and of text that changes no position.
+    LineWidth, Style, Dash, GraphicsState, Save, Restore, Transform, Clip
+    MoveTo, LineTo, CurveTo, CurveFromHere, CurveToEnd, ClosePath, Rectangle
+    Stroke, CloseStroke, Fill, EvenOddFill, FillStroke, EvenOddFillStroke, CloseFillStroke, CloseEvenOddFillStroke, EndPath
+    BeginText, EndText, CharSpacing, WordSpacing, HorizontalScale, Leading, Font, RenderMode, Rise
+    MoveText, MoveTextSetLeading, TextMatrix, NextLine, ShowText, ShowSpacedText, NextLineShowText, SpacedNextLineShowText
+    GlyphWidth
+    StrokeSpace, FillSpace, StrokeColour, StrokeColourN, FillColour, FillColourN
+    StrokeGray, FillGray, StrokeRgb, FillRgb, StrokeCmyk, FillCmyk
+    Shading, InlineImage, XObject
+    Point, BeginMarked, BeginMarkedWith, EndMarked
+}
+
+/// `any` takes up to that many operands, the others exactly that many.
+priv struct Row { word: str, op: Op, operands: u8, any: bool = false }
+
+priv const ROWS: [Row; 73] = [
+    Row { word: "w", op: .LineWidth, operands: 1 }, Row { word: "J", op: .Style, operands: 1 }, Row { word: "j", op: .Style, operands: 1 },
+    Row { word: "M", op: .Style, operands: 1 }, Row { word: "d", op: .Dash, operands: 2 }, Row { word: "ri", op: .Style, operands: 1 },
+    Row { word: "i", op: .Style, operands: 1 }, Row { word: "gs", op: .GraphicsState, operands: 1 }, Row { word: "q", op: .Save, operands: 0 },
+    Row { word: "Q", op: .Restore, operands: 0 }, Row { word: "cm", op: .Transform, operands: 6 }, Row { word: "m", op: .MoveTo, operands: 2 },
+    Row { word: "l", op: .LineTo, operands: 2 }, Row { word: "c", op: .CurveTo, operands: 6 }, Row { word: "v", op: .CurveFromHere, operands: 4 },
+    Row { word: "y", op: .CurveToEnd, operands: 4 }, Row { word: "h", op: .ClosePath, operands: 0 }, Row { word: "re", op: .Rectangle, operands: 4 },
+    Row { word: "S", op: .Stroke, operands: 0 }, Row { word: "s", op: .CloseStroke, operands: 0 }, Row { word: "f", op: .Fill, operands: 0 },
+    Row { word: "F", op: .Fill, operands: 0 }, Row { word: "f*", op: .EvenOddFill, operands: 0 }, Row { word: "B", op: .FillStroke, operands: 0 },
+    Row { word: "B*", op: .EvenOddFillStroke, operands: 0 }, Row { word: "b", op: .CloseFillStroke, operands: 0 },
+    Row { word: "b*", op: .CloseEvenOddFillStroke, operands: 0 }, Row { word: "n", op: .EndPath, operands: 0 }, Row { word: "W", op: .Clip, operands: 0 },
+    Row { word: "W*", op: .Clip, operands: 0 }, Row { word: "BT", op: .BeginText, operands: 0 }, Row { word: "ET", op: .EndText, operands: 0 },
+    Row { word: "Tc", op: .CharSpacing, operands: 1 }, Row { word: "Tw", op: .WordSpacing, operands: 1 }, Row { word: "Tz", op: .HorizontalScale, operands: 1 },
+    Row { word: "TL", op: .Leading, operands: 1 }, Row { word: "Tf", op: .Font, operands: 2 }, Row { word: "Tr", op: .RenderMode, operands: 1 },
+    Row { word: "Ts", op: .Rise, operands: 1 }, Row { word: "Td", op: .MoveText, operands: 2 }, Row { word: "TD", op: .MoveTextSetLeading, operands: 2 },
+    Row { word: "Tm", op: .TextMatrix, operands: 6 }, Row { word: "T*", op: .NextLine, operands: 0 }, Row { word: "Tj", op: .ShowText, operands: 1 },
+    Row { word: "TJ", op: .ShowSpacedText, operands: 1 }, Row { word: "'", op: .NextLineShowText, operands: 1 },
+    Row { word: "\"", op: .SpacedNextLineShowText, operands: 3 }, Row { word: "d0", op: .GlyphWidth, operands: 2 }, Row { word: "d1", op: .GlyphWidth, operands: 6 },
+    Row { word: "CS", op: .StrokeSpace, operands: 1 }, Row { word: "cs", op: .FillSpace, operands: 1 }, Row { word: "SC", op: .StrokeColour, operands: 4, any: true },
+    Row { word: "SCN", op: .StrokeColourN, operands: 33, any: true }, Row { word: "sc", op: .FillColour, operands: 4, any: true },
+    Row { word: "scn", op: .FillColourN, operands: 33, any: true }, Row { word: "G", op: .StrokeGray, operands: 1 }, Row { word: "g", op: .FillGray, operands: 1 },
+    Row { word: "RG", op: .StrokeRgb, operands: 3 }, Row { word: "rg", op: .FillRgb, operands: 3 }, Row { word: "K", op: .StrokeCmyk, operands: 4 },
+    Row { word: "k", op: .FillCmyk, operands: 4 }, Row { word: "sh", op: .Shading, operands: 1 },
+    Row { word: "BI", op: .InlineImage, operands: 0 }, Row { word: "ID", op: .InlineImage, operands: 0 }, Row { word: "EI", op: .InlineImage, operands: 1 }, Row { word: "Do", op: .XObject, operands: 1 },
+    Row { word: "MP", op: .Point, operands: 1 }, Row { word: "DP", op: .Point, operands: 2 }, Row { word: "BMC", op: .BeginMarked, operands: 1 },
+    Row { word: "BDC", op: .BeginMarkedWith, operands: 2 }, Row { word: "EMC", op: .EndMarked, operands: 0 }, Row { word: "BX", op: .Point, operands: 0 },
+    Row { word: "EX", op: .Point, operands: 0 },
+]
+
+/// Known to pdf.js without being operators, so that it reads on from `BM` to `BMC` and from `fa` to `false`.
+priv const PARTS: [str; 10] = ["BM", "BD", "true", "fa", "fal", "fals", "false", "nu", "nul", "null"]
+
+/// What `find` gives for one of `PARTS`.
+priv const NO_OPERATOR: u8 = 255
+
+/// The row of a word of one or two bytes, plus one: looked up millions of times for a drawing.
+struct Words { short: Vec<u8> }
+
+fn Words.new() -> Words {
+    let short: Vec<u8> = Vec.filled(65_536, 0)
+    for i in 0..ROWS.len() { if ROWS[i].word.len() < 3 { short[key_of(ROWS[i].word)] = (i + 1).to_u8() } }
+    for part in PARTS { if part.len() < 3 { short[key_of(part)] = NO_OPERATOR } }
+    Words { short }
+}
+
+priv fn key_of(word: [u8]) -> u64 { if word.len() == 1 { word[0].to_u64() } else { word[0].to_u64() * 256 + word[1].to_u64() } }
+
+/// 0 for a word that is not known.
+@inline
+priv fn Words.find(w: Words, word: [u8]) -> u8 {
+    if word.len() < 3 { return w.short[key_of(word)] }
+    if word.len() > 5 { return 0 }
+    for i in 0..ROWS.len() { if std.bytes.eq(ROWS[i].word, word) { return (i + 1).to_u8() } }
+    for part in PARTS { if std.bytes.eq(part, word) { return NO_OPERATOR } }
+    0
+}
+
+/// The word at `at`, split as pdf.js splits it: a known word only grows into a longer known word, so `Qq` is two and `f*` one.
+fn Words.next(w: Words, data: [u8], mut at: u64) -> u8 fails { BadSyntax } {
+    let from = at
+    at += 1
+    let first = data[from]
+    if (first < 0x20 || first > 0x7f) && at < data.len() && data[at] >= 0x20 && data[at] <= 0x7f { return 0 }
+    let row = w.find(data[from..at])
+    while at < data.len() && CLASS[data[at].to_u64()] == 0 {
+        let longer = w.find(data[from..at + 1])
+        if row != 0 && longer == 0 { break }
+        if at - from == 128 { fail BadSyntax {} }
+        row = longer
+        at += 1
+    }
+    row
+}

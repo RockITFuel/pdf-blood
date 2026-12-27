@@ -1,0 +1,118 @@
+/// A file whose tables are damaged or missing: its objects are found by searching for `5 0 obj`. As `indexObjects` in pdf.js.
+namespace pdf.read
+
+@derive(Copy, Eq)
+priv enum Mark { EndOfObject, Object, Table }
+
+priv fn is_word(data: [u8], at: u64) -> bool {
+    let b = peek(data, at)
+    is_digit((b & 255).to_u8()) && b < 256 || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '_'
+}
+
+/// The word ends here, and not in the middle of a longer one.
+priv fn ends_with(data: [u8], at: u64, word: [u8]) -> bool { starts_at(data, at, word) && !is_word(data, at + word.len()) }
+
+/// `5 0 obj` at `at`: its number, its generation and where it ends.
+priv fn header_at(data: [u8], at: u64) -> Option<(u64, u64, u64)> {
+    let next = at
+    let .Some(number) = digits_here(data, mut next) else { return .None }
+    if !gap(data, mut next) { return .None }
+    let .Some(generation) = digits_here(data, mut next) else { return .None }
+    if !gap(data, mut next) || !ends_with(data, next, b"obj") { return .None }
+    .Some((number, generation, next + 3))
+}
+
+priv fn digits_here(data: [u8], mut at: u64) -> Option<u64> { if at < data.len() && is_digit(data[at]) { take_digits(data, mut at) } else { .None } }
+
+priv fn gap(data: [u8], mut at: u64) -> bool {
+    let from = at
+    while at < data.len() && is_space(data[at]) { at += 1 }
+    at > from
+}
+
+/// The first `endobj`, object header or `xref` from `from` on, and where it ends.
+priv fn next_mark(data: [u8], from: u64) -> Option<(Mark, u64, u64)> {
+    let at = from
+    while at < data.len() {
+        let b = data[at]
+        if (b == 'e' || b == 'x' || is_digit(b)) && (at == 0 || !is_word(data, at - 1)) {
+            if b == 'e' && ends_with(data, at, b"endobj") { return .Some((.EndOfObject, at, at + 6)) }
+            if b == 'x' && ends_with(data, at, b"xref") { return .Some((.Table, at, at + 4)) }
+            if is_digit(b) { if header_at(data, at) is .Some((_, _, end)) { return .Some((.Object, at, end)) } }
+        }
+        at += 1
+    }
+    .None
+}
+
+/// Fills `places` and gives the trailer, or an empty one.
+fn Document.search(mut d: Document) {
+    d.places.clear()
+    d.packs = Map.new<u32, Pack>()
+    d.trailer = pdf.object.Dict.new()
+    d.repaired = true
+    let trailers: Vec<u64> = []
+    let tables: Vec<u64> = []
+    let at: u64 = 0
+    let size = d.data.len()
+    while at < size {
+        if d.data[at] == '%' { while at < size && d.data[at] != '\n' && d.data[at] != '\r' { at += 1 }; continue }
+        if is_space(d.data[at]) { at += 1; continue }
+        if ends_with(d.data, at, b"xref") {
+            at = std.bytes.find(d.data, at, size, b"trailer")
+            if at < size { trailers.push(at) }
+            at = std.bytes.find(d.data, at, size, b"startxref")
+        } else if ends_with(d.data, at, b"trailer") {
+            trailers.push(at)
+            at += 7
+        } else if header_at(d.data, at) is .Some((number, generation, body)) {
+            let end = if next_mark(d.data, body) is .Some((mark, from, to)) { if mark == .EndOfObject { to } else { from } } else { size }
+            d.found(number, generation, at, body, end)
+            let tag = std.bytes.find(d.data, at, end, b"/XRef")
+            if tag < end && !is_word(d.data, tag + 5) { tables.push(at) }
+            at = end
+        } else {
+            // As pdf.js: what follows on the same line is passed over, up to a `<`.
+            at += 1
+            while at < size && d.data[at] != '\n' && d.data[at] != '\r' && d.data[at] != '<' { at += 1 }
+        }
+    }
+    let from_tables = Vec.new<pdf.object.Dict>()
+    for i in 0..tables.len() { if (try d.read_table_stream(tables[i])).ok() is .Some(dict) { from_tables.push(dict.clone()) } }
+    d.trailer = d.best_trailer(trailers, move from_tables)
+}
+
+/// The last object with a number counts, unless it is cut off.
+fn Document.found(mut d: Document, number: u64, generation: u64, at: u64, body: u64, end: u64) {
+    if number >= std.num.max(d.data.len(), 1_000_000) || generation > 0xffff_ffff { return }
+    let place = Place.At { offset: at, generation: generation.to_u32() }
+    if number < d.places.len() {
+        if d.places[number] is .At { generation: known, .. } {
+            let start = body
+            if known.to_u64() != generation || (try parse_object(d.data[0..end], mut start)).is_err() { return }
+            d.places[number] = place
+            return
+        }
+    }
+    d.claim(number, place)
+}
+
+/// The first trailer with a whole page tree and an `/ID`, else the last one with a page tree, else what a table stream says.
+fn Document.best_trailer(mut d: Document, trailers: [u64], move from_tables: Vec<pdf.object.Dict>) -> pdf.object.Dict {
+    let usable = pdf.object.Dict.new()
+    for i in 0..trailers.len() {
+        let at = trailers[i] + 7
+        let .Dictionary(dict) = parse_object(d.data, mut at, true) ?? .Null else { continue }
+        let .Some(root) = d.dict(dict, "Root") else { continue }
+        let .Some(tree) = d.dict(root, "Pages") else { continue }
+        if d.whole(tree, "Count").is_some() && dict.has("ID") { return dict.clone() }
+        usable = dict.clone()
+    }
+    if !usable.keys.is_empty() { return usable }
+    for dict in move from_tables { if dict.has("Root") { return dict } }
+    if !trailers.is_empty() { return usable }
+    for number in 0..d.places.len() {
+        if d.places[number] is .At { .. } { if d.object(number.to_u32()) is .Dictionary(dict) { if dict.has("Root") { return dict.clone() } } }
+    }
+    usable
+}

@@ -1,0 +1,104 @@
+/// Objects as the bytes of a file.
+namespace pdf.object
+
+priv fn is_delimiter(b: u8) -> bool {
+    b == '(' || b == ')' || b == '<' || b == '>' || b == '[' || b == ']' || b == '{' || b == '}' || b == '/' || b == '%'
+}
+
+pub fn push_name(mut out: std.bytes.Bytes, name: str) {
+    out.push_byte('/')
+    for c in name.chars() {
+        let b = (c & 255).to_u8()
+        if b < 0x21 || b > 0x7e || b == '#' || is_delimiter(b) {
+            out.push_byte('#')
+            out.push_hex(b.to_u64(), 2, std.enc.Case.Upper)
+        } else { out.push_byte(b) }
+    }
+}
+
+/// Six decimals at most, never an exponent: PDF has none.
+pub fn push_number(mut out: std.bytes.Bytes, value: f64) {
+    if !value.is_finite() || value == 0.0 { out.push_byte('0'); return }
+    if value == value.trunc() && value.abs() < 9_007_199_254_740_992.0 { out.push_i64(value.to_i64()); return }
+    let text: str = ""
+    std.text.push_f64(mut text, value, 6)
+    let digits: [u8] = text
+    let end = digits.len()
+    if text.contains(".") {
+        while end > 0 && digits[end - 1] == '0' { end -= 1 }
+        if end > 0 && digits[end - 1] == '.' { end -= 1 }
+    }
+    if end == 0 || std.bytes.eq(digits[0..end], b"-0") { out.push_byte('0') } else { out.push_bytes(digits[0..end]) }
+}
+
+pub fn push_literal_string(mut out: std.bytes.Bytes, bytes: [u8]) {
+    out.push_byte('(')
+    for b in bytes {
+        match b {
+            '(' => out.push_str("\\("),
+            ')' => out.push_str("\\)"),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ if b < 0x20 || b > 0x7e => {
+                out.push_byte('\\')
+                out.push_byte('0' + (b >> 6))
+                out.push_byte('0' + ((b >> 3) & 7))
+                out.push_byte('0' + (b & 7))
+            },
+            _ => out.push_byte(b),
+        }
+    }
+    out.push_byte(')')
+}
+
+priv fn push_dict(mut out: std.bytes.Bytes, d: Dict) {
+    if d.keys.is_empty() { out.push_str("<<>>"); return }
+    out.push_str("<<")
+    for i in 0..d.keys.len() {
+        out.push_byte(' ')
+        push_name(mut out, d.keys[i])
+        out.push_byte(' ')
+        push_object(mut out, d.values[i])
+    }
+    out.push_str(" >>")
+}
+
+/// A stream is written with its real `/Length`, whatever its dictionary says.
+pub fn push_object(mut out: std.bytes.Bytes, o: Object) {
+    match o {
+        .Null => out.push_str("null"),
+        .Bool(value) => out.push_str(if value { "true" } else { "false" }),
+        .Number(value) => push_number(mut out, value),
+        .Name(name) => push_name(mut out, name),
+        .Text { bytes, hex } => if hex {
+            out.push_byte('<')
+            for b in bytes { out.push_hex(b.to_u64(), 2, std.enc.Case.Upper) }
+            out.push_byte('>')
+        } else { push_literal_string(mut out, bytes) },
+        .Array(items) => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(' ') }
+                push_object(mut out, items[i])
+            }
+            out.push_byte(']')
+        },
+        .Dictionary(d) => push_dict(mut out, d),
+        .Ref { number, generation } => {
+            out.push_u64(number.to_u64())
+            out.push_byte(' ')
+            out.push_u64(generation.to_u64())
+            out.push_str(" R")
+        },
+        .Stream { dict, data } => {
+            let sized = dict.clone()
+            sized.set("Length", Object.Number(data.len().to_f64()))
+            push_dict(mut out, sized)
+            out.push_str("\nstream\n")
+            out.push_bytes(data)
+            out.push_str("\nendstream")
+        },
+    }
+}

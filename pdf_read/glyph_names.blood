@@ -1,0 +1,113 @@
+/// From the names of glyphs to characters.
+namespace pdf.read
+
+fn listed_glyph(name: str) -> Option<u32> {
+    let .Some(i) = pdf.object.find_name(GLYPH_NAMES, GLYPH_STARTS, name) else { return .None }
+    .Some(GLYPH_VALUES[i].to_u32())
+}
+
+/// The digits at the start, as `parseInt(text, 16)`.
+priv fn hex_prefix(text: [u8]) -> Option<u32> {
+    let value: u32 = 0
+    let i: u64 = 0
+    while i < text.len() && i < 7 {
+        let .Some(digit) = hex_value(text[i].to_u32()) else { break }
+        value = value * 16 + digit.to_u32()
+        i += 1
+    }
+    if i == 0 { .None } else { .Some(value) }
+}
+
+/// A listed name, or `uni20AC` and `u20AC`, which say their character.
+fn glyph_character(name: str) -> Option<u32> {
+    if listed_glyph(name) is .Some(code) { return .Some(code) }
+    let text: [u8] = name
+    if text.len() < 5 || text.len() > 7 || text[0] != 'u' { return .None }
+    let digits = if text.len() == 7 && text[1] == 'n' && text[2] == 'i' { text[3..] } else { text[1..] }
+    for b in digits { if b >= 'a' && b <= 'z' { return .None } }
+    hex_prefix(digits)
+}
+
+priv fn decimal(text: [u8]) -> Option<u32> {
+    let value: u32 = 0
+    for b in text { if !is_digit(b) { return .None }; value = value * 10 + (b - '0').to_u32() }
+    .Some(value)
+}
+
+/// What the glyph names of a simple font say, by code. Names as `G41`, `g0041` and `c65` carry a number; in one that is no
+/// decimal number, all of them are hexadecimal.
+fn named_meaning(names: [str], base: Option<pdf.object.Encoding>, hexadecimal: bool = false) -> Map<u32, str> {
+    let out = Map.new<u32, str>()
+    for i in 0..names.len() {
+        if names[i].is_empty() { continue }
+        if listed_glyph(names[i]) is .Some(found) { out.insert(i.to_u32(), character(found)); continue }
+        let text: [u8] = names[i]
+        let code: u32 = 0
+        match text[0] {
+            'G' if text.len() == 3 => code = hex_prefix(text[1..]) ?? 0,
+            'g' if text.len() == 5 => code = hex_prefix(text[1..]) ?? 0,
+            'C' | 'c' if text.len() == 3 || text.len() == 4 => {
+                if hexadecimal { code = hex_prefix(text[1..]) ?? 0 }
+                else if decimal(text[1..]) is .Some(number) { code = number }
+                else if hex_prefix(text[1..]).is_some() { return named_meaning(names, base, true) }
+            },
+            'u' => code = glyph_character(names[i]) ?? 0,
+            _ => if names[i] == "f_h" || names[i] == "f_t" || names[i] == "T_h" { out.insert(i.to_u32(), names[i].replace("_", "")) },
+        }
+        if code == 0 || code > 0x10ffff { continue }
+        if base is .Some(encoding) {
+            if code.to_u64() == i { if listed_glyph(encoding.glyph(i)) is .Some(usual) { out.insert(i.to_u32(), character(usual)); continue } }
+        }
+        out.insert(i.to_u32(), character(code))
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+enum Category { Plain, Space, Diacritic, Format }
+
+priv fn in_runs(runs: [u32], code: u32) -> bool {
+    let low: u64 = 0
+    let high = runs.len() / 2
+    while low < high {
+        let middle = (low + high) / 2
+        if code < runs[middle * 2] { high = middle } else if code > runs[middle * 2 + 1] { low = middle + 1 } else { return true }
+    }
+    false
+}
+
+priv fn category_of(code: u32) -> Category {
+    if code == 32 || (code >= 9 && code <= 13) || code == 0xa0 || code == 0x1680 || (code >= 0x2000 && code <= 0x200a) || code == 0x2028 || code == 0x2029
+        || code == 0x202f || code == 0x205f || code == 0x3000 || code == 0xfeff { return .Space }
+    if code < 0xad { return .Plain }
+    if in_runs(DIACRITIC_RUNS, code) { .Diacritic } else if in_runs(FORMAT_RUNS, code) { .Format } else { .Plain }
+}
+
+/// The category all characters of a glyph share, or `Plain`.
+fn category(text: str) -> Category {
+    let shared: Option<Category> = .None
+    for code in text.chars() {
+        let own = category_of(code)
+        if shared is .Some(before) { if before != own { return .Plain } }
+        shared = .Some(own)
+    }
+    shared ?? .Plain
+}
+
+/// Ligatures and the like written out, as pdf.js gives text: `ﬁ` becomes `fi`.
+fn normalized(text: str) -> str {
+    let plain = true
+    for code in text.chars() { if code >= 0xa0 { plain = false } }
+    if plain { return text.clone() }
+    let out: str = ""
+    for code in text.chars() {
+        let low: u64 = 0
+        let high = NORMALIZED_CODES.len()
+        while low < high {
+            let middle = (low + high) / 2
+            if NORMALIZED_CODES[middle] < code { low = middle + 1 } else { high = middle }
+        }
+        if low < NORMALIZED_CODES.len() && NORMALIZED_CODES[low] == code { out.push(NORMALIZED_TEXTS[low]) } else { std.text.push_scalar(mut out, code) }
+    }
+    out
+}

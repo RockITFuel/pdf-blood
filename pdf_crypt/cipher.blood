@@ -1,0 +1,232 @@
+/// RC4 and AES-CBC, only to read and extend PDFs that are written with them. RC4 is broken and the tables of this AES can be
+/// timed: do not protect anything new with either.
+namespace pdf_crypt
+
+/// The tables of AES, computed once: the substitution, and each round's work on one byte for both directions.
+pub struct Tables { priv box: [u8; 256], priv unbox: [u8; 256], priv forward: [u32; 256], priv back: [u32; 256] }
+
+priv const BLOCK: u64 = 16
+
+/// Times x in the field of AES.
+priv fn double(b: u8) -> u8 { (b << 1) ^ (if b >= 128 { 0x1b } else { 0 }) }
+
+pub fn Tables.new() -> Tables {
+    let t = Tables { box: [0; 256], unbox: [0; 256], forward: [0; 256], back: [0; 256] }
+    // `power` runs through every value but 0 and `inverse` is always one divided by it.
+    let power: u8 = 1
+    let inverse: u8 = 1
+    for _ in 0u64..255 {
+        power = power ^ double(power)
+        inverse = inverse ^ (inverse << 1)
+        inverse = inverse ^ (inverse << 2)
+        inverse = inverse ^ (inverse << 4)
+        if inverse >= 128 { inverse = inverse ^ 9 }
+        let mixed = inverse ^ std.u8.rotate_left(inverse, 1) ^ std.u8.rotate_left(inverse, 2) ^ std.u8.rotate_left(inverse, 3) ^ std.u8.rotate_left(inverse, 4)
+        t.box[power.to_u64()] = mixed ^ 0x63
+    }
+    t.box[0] = 0x63
+    for i in 0u64..256 {
+        let out = t.box[i]
+        t.unbox[out.to_u64()] = i.to_u8()
+        let two = double(out)
+        t.forward[i] = word(two, out, out, two ^ out)
+    }
+    for i in 0u64..256 {
+        let one = t.unbox[i]
+        let two = double(one)
+        let four = double(two)
+        let eight = double(four)
+        t.back[i] = word(eight ^ four ^ two, eight ^ one, eight ^ four ^ one, eight ^ two ^ one)
+    }
+    t
+}
+
+@inline
+priv fn word(a: u8, b: u8, c: u8, d: u8) -> u32 { (a.to_u32() << 24) | (b.to_u32() << 16) | (c.to_u32() << 8) | d.to_u32() }
+
+@inline
+priv fn part(w: u32, shift: u32) -> u64 { ((w >> shift) & 255).to_u64() }
+
+@inline
+priv fn word_at(data: [u8], at: u64) -> u32 { word(data[at], data[at + 1], data[at + 2], data[at + 3]) }
+
+priv fn boxed(box: [u8; 256], a: u32, b: u32, c: u32, d: u32) -> u32 { word(box[part(a, 24)], box[part(b, 16)], box[part(c, 8)], box[part(d, 0)]) }
+
+/// The keys of the rounds, for a key of 16 or 32 bytes.
+priv fn expand(t: Tables, key: [u8]) -> Vec<u32> {
+    let size = key.len() / 4
+    let count = 4 * (size + 7)
+    let keys: Vec<u32> = Vec.with_capacity(count)
+    for i in 0..size { keys.push(word_at(key, i * 4)) }
+    let constant: u8 = 1
+    for i in size..count {
+        let last = keys[i - 1]
+        if i % size == 0 {
+            last = boxed(t.box, last << 8, last << 8, last << 8, last >> 24) ^ (constant.to_u32() << 24)
+            constant = double(constant)
+        } else if size > 6 && i % size == 4 { last = boxed(t.box, last, last, last, last) }
+        keys.push(keys[i - size] ^ last)
+    }
+    keys
+}
+
+/// The same keys for the way back, where the mixing of the columns comes first.
+priv fn turned(t: Tables, keys: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(keys.len())
+    let rounds = keys.len() / 4 - 1
+    for round in 0..rounds + 1 {
+        for i in 0u64..4 {
+            let k = keys[(rounds - round) * 4 + i]
+            out.push(if round == 0 || round == rounds { k } else { mixed(t.back, t.box[part(k, 24)].to_u64(), t.box[part(k, 16)].to_u64(), t.box[part(k, 8)].to_u64(), t.box[part(k, 0)].to_u64()) })
+        }
+    }
+    out
+}
+
+@inline
+priv fn mixed(table: [u32; 256], a: u64, b: u64, c: u64, d: u64) -> u32 {
+    table[a] ^ std.u32.rotate_right(table[b], 8) ^ std.u32.rotate_right(table[c], 16) ^ std.u32.rotate_right(table[d], 24)
+}
+
+@inline
+priv fn seal(t: Tables, keys: [u32], s: (u32, u32, u32, u32)) -> (u32, u32, u32, u32) {
+    let (a, b, c, d) = (s.0 ^ keys[0], s.1 ^ keys[1], s.2 ^ keys[2], s.3 ^ keys[3])
+    let at: u64 = 4
+    while at + 4 < keys.len() {
+        let e = mixed(t.forward, part(a, 24), part(b, 16), part(c, 8), part(d, 0)) ^ keys[at]
+        let f = mixed(t.forward, part(b, 24), part(c, 16), part(d, 8), part(a, 0)) ^ keys[at + 1]
+        let g = mixed(t.forward, part(c, 24), part(d, 16), part(a, 8), part(b, 0)) ^ keys[at + 2]
+        d = mixed(t.forward, part(d, 24), part(a, 16), part(b, 8), part(c, 0)) ^ keys[at + 3]
+        a = e
+        b = f
+        c = g
+        at += 4
+    }
+    (boxed(t.box, a, b, c, d) ^ keys[at], boxed(t.box, b, c, d, a) ^ keys[at + 1], boxed(t.box, c, d, a, b) ^ keys[at + 2], boxed(t.box, d, a, b, c) ^ keys[at + 3])
+}
+
+@inline
+priv fn unseal(t: Tables, keys: [u32], s: (u32, u32, u32, u32)) -> (u32, u32, u32, u32) {
+    let (a, b, c, d) = (s.0 ^ keys[0], s.1 ^ keys[1], s.2 ^ keys[2], s.3 ^ keys[3])
+    let at: u64 = 4
+    while at + 4 < keys.len() {
+        let e = mixed(t.back, part(a, 24), part(d, 16), part(c, 8), part(b, 0)) ^ keys[at]
+        let f = mixed(t.back, part(b, 24), part(a, 16), part(d, 8), part(c, 0)) ^ keys[at + 1]
+        let g = mixed(t.back, part(c, 24), part(b, 16), part(a, 8), part(d, 0)) ^ keys[at + 2]
+        d = mixed(t.back, part(d, 24), part(c, 16), part(b, 8), part(a, 0)) ^ keys[at + 3]
+        a = e
+        b = f
+        c = g
+        at += 4
+    }
+    (boxed(t.unbox, a, d, c, b) ^ keys[at], boxed(t.unbox, b, a, d, c) ^ keys[at + 1], boxed(t.unbox, c, b, a, d) ^ keys[at + 2], boxed(t.unbox, d, c, b, a) ^ keys[at + 3])
+}
+
+priv fn usable(key: [u8]) -> bool { key.len() == 16 || key.len() == 32 }
+
+/// The whole blocks of `data`, as they are: no padding is taken off. The key has 16 or 32 bytes and `iv` 16, or nothing comes back.
+pub fn open_blocks(t: Tables, key: [u8], iv: [u8], data: [u8]) -> Vec<u8> {
+    if !usable(key) || iv.len() != BLOCK { return [] }
+    let keys = turned(t, expand(t, key))
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    let before = (word_at(iv, 0), word_at(iv, 4), word_at(iv, 8), word_at(iv, 12))
+    let at: u64 = 0
+    while data.len() - at >= BLOCK {
+        let own = (word_at(data, at), word_at(data, at + 4), word_at(data, at + 8), word_at(data, at + 12))
+        let plain = unseal(t, keys, own)
+        out.push_u32_be(plain.0 ^ before.0)
+        out.push_u32_be(plain.1 ^ before.1)
+        out.push_u32_be(plain.2 ^ before.2)
+        out.push_u32_be(plain.3 ^ before.3)
+        before = own
+        at += BLOCK
+    }
+    out.into_vec()
+}
+
+/// The whole blocks of `data` in CBC mode, without padding.
+pub fn seal_blocks(t: Tables, key: [u8], iv: [u8], data: [u8]) -> Vec<u8> {
+    if !usable(key) || iv.len() != BLOCK { return [] }
+    let keys = expand(t, key)
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    let last = (word_at(iv, 0), word_at(iv, 4), word_at(iv, 8), word_at(iv, 12))
+    let at: u64 = 0
+    while data.len() - at >= BLOCK {
+        last = seal(t, keys, (word_at(data, at) ^ last.0, word_at(data, at + 4) ^ last.1, word_at(data, at + 8) ^ last.2, word_at(data, at + 12) ^ last.3))
+        out.push_u32_be(last.0)
+        out.push_u32_be(last.1)
+        out.push_u32_be(last.2)
+        out.push_u32_be(last.3)
+        at += BLOCK
+    }
+    out.into_vec()
+}
+
+/// A string or stream of a PDF: its first block is the IV. As pdf.js: a cut off block is left out, and padding that is not right
+/// stays, because damaged files have it.
+pub fn open_aes(t: Tables, key: [u8], data: [u8]) -> Vec<u8> {
+    if data.len() < 2 * BLOCK { return [] }
+    let out = open_blocks(t, key, data[0..BLOCK], data[BLOCK..])
+    if out.is_empty() { return out }
+    let count = out[out.len() - 1].to_u64()
+    if count > BLOCK { return out }
+    for i in out.len() - count..out.len() { if out[i].to_u64() != count { return out } }
+    out.truncate(out.len() - count)
+    out
+}
+
+/// `data` as a PDF holds it: the IV, then the padded blocks.
+pub fn seal_aes(t: Tables, key: [u8], iv: [u8], data: [u8]) -> Vec<u8> {
+    let padded = data.to_vec()
+    let count = BLOCK - data.len() % BLOCK
+    for _ in 0..count { padded.push(count.to_u8()) }
+    let out = iv.to_vec()
+    out.append_move(seal_blocks(t, key, iv, padded))
+    out
+}
+
+/// Both ways. An empty key gives nothing.
+pub fn rc4(key: [u8], data: [u8]) -> Vec<u8> {
+    if key.is_empty() { return [] }
+    let state: [u8; 256] = [0; 256]
+    for i in 0u64..256 { state[i] = i.to_u8() }
+    let j: u64 = 0
+    for i in 0u64..256 {
+        j = (j + state[i].to_u64() + key[i % key.len()].to_u64()) & 255
+        let held = state[i]
+        state[i] = state[j]
+        state[j] = held
+    }
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    let i: u64 = 0
+    j = 0
+    for b in data {
+        i = (i + 1) & 255
+        let a = state[i]
+        j = (j + a.to_u64()) & 255
+        let c = state[j]
+        state[i] = c
+        state[j] = a
+        out.push(b ^ state[(a.to_u64() + c.to_u64()) & 255])
+    }
+    out
+}
+
+/// The hash of revision 6 for an empty password (ISO 32000-2, algorithm 2.B). It ends after 288 rounds at most: a last byte is
+/// never above 255.
+pub fn hash_empty_password(t: Tables, salt: [u8]) -> Vec<u8> {
+    let k: Vec<u8> = std.crypto.sha256(salt).to_vec()
+    let round: u64 = 0
+    loop {
+        let block: Vec<u8> = Vec.with_capacity(k.len() * 64)
+        for _ in 0u64..64 { block.append_copy(k) }
+        let e = seal_blocks(t, k[0..16], k[16..32], block)
+        let sum: u64 = 0
+        for i in 0u64..16 { sum += e[i].to_u64() }
+        k = match sum % 3 { 0 => std.crypto.sha256(e).to_vec(), 1 => std.crypto.sha384(e).to_vec(), _ => std.crypto.sha512(e).to_vec() }
+        round += 1
+        if round >= 64 && e[e.len() - 1].to_u64() + 32 <= round { break }
+    }
+    k.truncate(32)
+    k
+}

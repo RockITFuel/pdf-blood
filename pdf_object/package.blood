@@ -1,0 +1,6 @@
+/// PDF objects as plain values, and how they are written. Pure.
+Package {
+    name: "pdf.object"
+    version: "0.1.0"
+    caps: []
+}

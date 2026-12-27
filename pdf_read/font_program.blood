@@ -1,0 +1,166 @@
+/// The one thing text needs from a font program: which glyph name stands at each code, for a font whose dictionary does not say.
+namespace pdf.read
+
+/// 256 names, empty where there is none; or an empty list when the program names no glyphs.
+fn program_encoding(data: [u8]) -> Vec<str> {
+    if data.len() < 4 { return [] }
+    if (data[0] == '%' && data[1] == '!') || (data[0] == 0x80 && data[1] == 1) { return type1_encoding(data) }
+    if data[0] == 0 || data[0] == 't' || data[0] == 'O' { return [] }
+    compact_encoding(data) ?? []
+}
+
+/// `/Encoding StandardEncoding def`, or a list of `dup 65 /A put`.
+priv fn type1_encoding(data: [u8]) -> Vec<str> {
+    let end = std.bytes.find(data, 0, data.len(), b"eexec")
+    let at = std.bytes.find(data, 0, end, b"/Encoding")
+    if at >= end { return [] }
+    at += 9
+    if take_word(data, mut at, b"StandardEncoding") { return [pdf.object.Encoding.Standard.glyph(code) for code in 0u64..256] }
+    let out: Vec<str> = Vec.filled(256, "")
+    while at < end {
+        let token = next_token(data[0..end], mut at) catch { BadSyntax {} => { at += 1; continue } }
+        let .Word { from, to } = token else { if token is .End { break }; continue }
+        if std.bytes.eq(data[from..to], b"def") || std.bytes.eq(data[from..to], b"readonly") { break }
+        if !std.bytes.eq(data[from..to], b"dup") { continue }
+        let .Some(code) = take_digits(data[0..end], mut at) else { continue }
+        skip_space(data[0..end], mut at)
+        if peek(data, at) == '/' && code < 256 { out[code] = scan_name(data[0..end], mut at) }
+    }
+    out
+}
+
+/// An index of a compact font: where each of its parts starts, and where the last one ends.
+priv fn read_index(data: [u8], mut at: u64) -> Option<Vec<u64>> {
+    if at + 2 > data.len() { return .None }
+    let count = big_endian(data, at, 2)
+    at += 2
+    if count == 0 { return .Some([]) }
+    let size = peek(data, at).to_u64()
+    if size < 1 || size > 4 || at + 1 + (count + 1) * size > data.len() { return .None }
+    let base = at + (count + 1) * size
+    let out: Vec<u64> = []
+    for i in 0..count + 1 {
+        let place = base + big_endian(data, at + 1 + i * size, size)
+        if place > data.len() || (i > 0 && place < out[i - 1]) { return .None }
+        out.push(place)
+    }
+    at = out[count]
+    .Some(out)
+}
+
+/// The operands of one operator in a dictionary of a compact font; two-byte operators count from 1200.
+priv fn dict_value(data: [u8], wanted: u64) -> Option<u64> {
+    let at: u64 = 0
+    let last: i64 = 0
+    while at < data.len() {
+        let b = data[at].to_i64()
+        at += 1
+        if b <= 21 {
+            let op = b.to_u64()
+            if b == 12 { op = 1200 + (peek(data, at) & 255).to_u64(); at += 1 }
+            if op == wanted { return .Some(std.num.max(last, 0).to_u64()) }
+            last = 0
+        } else if b == 28 { if at + 2 > data.len() { return .None }; last = big_endian(data, at, 2).to_i64(); at += 2 }
+        else if b == 29 { if at + 4 > data.len() { return .None }; last = big_endian(data, at, 4).to_i64(); at += 4 }
+        else if b == 30 { while at < data.len() && data[at] & 15 != 15 { at += 1 }; at += 1 }
+        else if b >= 32 && b <= 246 { last = b - 139 }
+        else if b >= 247 && b <= 250 { last = (b - 247) * 256 + (peek(data, at) & 255).to_i64() + 108; at += 1 }
+        else if b >= 251 && b <= 254 { last = -(b - 251) * 256 - (peek(data, at) & 255).to_i64() - 108; at += 1 }
+    }
+    .None
+}
+
+priv fn compact_encoding(data: [u8]) -> Option<Vec<str>> {
+    let at = data[2].to_u64()
+    let _ = read_index(data, mut at)?
+    let tops = read_index(data, mut at)?
+    let strings = read_index(data, mut at)?
+    if tops.len() < 2 { return .None }
+    let top = data[tops[0]..tops[1]]
+    // A font by glyph number has no names.
+    if dict_value(top, 1230).is_some() { return .None }
+    let glyphs = dict_value(top, 17)?
+    let count = std.num.max(read_index(data, mut glyphs)?.len(), 1) - 1
+    let names = glyph_list(data, dict_value(top, 15) ?? 0, count, strings)
+    let out: Vec<str> = Vec.filled(256, "")
+    let encoding = dict_value(top, 16) ?? 0
+    if encoding < 2 {
+        for code in 0u64..256 {
+            let usual = if encoding == 0 { pdf.object.Encoding.Standard.glyph(code) } else { pdf.object.Encoding.Expert.glyph(code) }
+            if !usual.is_empty() && names.contains(usual) { out[code] = usual }
+        }
+        return .Some(out)
+    }
+    if encoding + 2 > data.len() { return .None }
+    let format = data[encoding]
+    let parts = data[encoding + 1].to_u64()
+    let next = encoding + 2
+    let glyph: u64 = 1
+    for _ in 0..parts {
+        let first = (peek(data, next) & 255).to_u64()
+        let more = if format & 127 == 0 { 0 } else { (peek(data, next + 1) & 255).to_u64() }
+        next += if format & 127 == 0 { 1 } else { 2 }
+        for code in first..first + more + 1 {
+            if code < 256 && glyph < names.len() { out[code] = names[glyph].clone() }
+            glyph += 1
+        }
+    }
+    if format & 128 != 0 {
+        for i in 0..(peek(data, next) & 255).to_u64() {
+            let place = next + 1 + i * 3
+            if place + 3 > data.len() { break }
+            out[data[place].to_u64()] = string_of(data, big_endian(data, place + 1, 2), strings)
+        }
+    }
+    .Some(out)
+}
+
+priv fn string_of(data: [u8], number: u64, strings: [u64]) -> str {
+    if number < CFF_STRINGS.len() { return CFF_STRINGS[number].clone() }
+    let i = number - CFF_STRINGS.len()
+    if i + 1 >= strings.len() { "" } else { std.text.from_utf8_lossy(data[strings[i]..strings[i + 1]]) }
+}
+
+/// The name of each glyph.
+priv fn glyph_list(data: [u8], charset: u64, count: u64, strings: [u64]) -> Vec<str> {
+    match charset {
+        0 => return [CFF_STRINGS[i].clone() for i in 0u64..229],
+        1 => return [name.clone() for name in EXPERT_CHARSET],
+        2 => return [name.clone() for name in EXPERT_SUBSET_CHARSET],
+        _ => {},
+    }
+    let out: Vec<str> = [".notdef"]
+    if charset >= data.len() { return out }
+    let format = data[charset]
+    let at = charset + 1
+    let size: u64 = if format == 0 { 2 } else if format == 1 { 3 } else { 4 }
+    while out.len() < count && at + size <= data.len() {
+        let first = big_endian(data, at, 2)
+        for i in 0..big_endian(data, at + 2, size - 2) + 1 { if out.len() < count { out.push(string_of(data, first + i, strings)) } }
+        at += size
+    }
+    out
+}
+
+/// Whether a TrueType font names itself for Windows only: its codes are then those of Windows.
+fn has_only_windows_names(data: [u8]) -> bool {
+    if data.len() < 12 { return false }
+    for i in 0..big_endian(data, 4, 2) {
+        let entry = 12 + i * 16
+        if entry + 16 > data.len() { return false }
+        if !starts_at(data, entry, b"name") { continue }
+        let at = big_endian(data, entry + 8, 4)
+        if at + 6 > data.len() || big_endian(data, at, 2) != 0 { return false }
+        let found = false
+        for k in 0..big_endian(data, at + 2, 2) {
+            let record = at + 6 + k * 12
+            if record + 6 > data.len() { break }
+            let platform = big_endian(data, record, 6)
+            // Macintosh, Roman, English.
+            if platform == 0x0001_0000_0000 { return false }
+            if platform == 0x0003_0001_0409 { found = true }
+        }
+        return found
+    }
+    false
+}

@@ -1,0 +1,232 @@
+/// Walks the operators of a page and its forms and writes down what is drawn. Every operator is counted as pdf.js emits it
+/// (`PartialEvaluator.getOperatorList`): a path's place there is the drawing order.
+namespace pdf.read
+
+@derive(Copy)
+struct State {
+    fill: u32 = GRAY
+    stroke: u32 = GRAY
+    /// pdf.js keeps a second colour space for `scn`, unset until a colour is.
+    fill_set: bool = false
+    stroke_set: bool = false
+    font: bool = false
+    x: f64 = 0.0
+    y: f64 = 0.0
+}
+
+/// One operator list of pdf.js. A font is announced once per list and again after each part of about 1,000 operators,
+/// and that announcement is an operator too.
+/// `held` keeps the operators of a group until it joins.
+struct List { announced: Vec<u32>, weight: u32, group: bool, held: Vec<bool> }
+
+struct Scan { out: Drawing, lists: Vec<List>, path: Vec<f32> }
+
+priv const PART: u32 = 1_000
+
+/// Forms in forms: deeper is no drawing.
+priv const MAX_FORMS: u64 = 32
+
+fn Scan.new() -> Scan { Scan { out: Drawing.new(), lists: [List { announced: [], weight: 0, group: false, held: [] }], path: [] } }
+
+/// One operator more. `ends` for `Q` and `ET`, after which pdf.js closes a part a little sooner.
+@inline
+fn Scan.emit(mut s: Scan, ends: bool = false) {
+    s.out.operators += 1
+    s.count(ends)
+}
+
+priv fn Scan.count(mut s: Scan, ends: bool) {
+    let last = s.lists.len() - 1
+    if s.lists[last].group { s.lists[last].held.push(ends); return }
+    s.lists[last].weight += 1
+    if s.lists[last].weight >= PART || (ends && s.lists[last].weight >= PART - 5) {
+        s.lists[last].weight = 0
+        s.lists[last].announced.clear()
+    }
+}
+
+fn Scan.announce(mut s: Scan, what: u32) {
+    let last = s.lists.len() - 1
+    if s.lists[last].announced.contains(what) { return }
+    s.lists[last].announced.push(what)
+    s.emit()
+}
+
+/// A transparency group is a list of its own that joins the one around it at its end.
+fn Scan.open_list(mut s: Scan) { s.lists.push(List { announced: [], weight: 0, group: true, held: [] }) }
+
+fn Scan.join_list(mut s: Scan) {
+    let .Ok(inner) = try s.lists.pop() else { return }
+    let List { announced, held, .. } = move inner
+    let last = s.lists.len() - 1
+    for what in announced { if !s.lists[last].announced.contains(what) { s.lists[last].announced.push(what) } }
+    for ends in held { s.count(ends) }
+}
+
+/// The drawing of page `page`, counted from 0, with the looks of its annotations after it.
+pub fn Document.drawing(mut d: Document, page: u64) -> Drawing fails { Error } {
+    if page >= d.pages.len() { fail .NoSuchPage }
+    let content = d.page_content(page)
+    let scope = d.page_scope(page)
+    let s = Scan.new()
+    d.operators = 0
+    d.scan(mut s, content, scope, State {}, 0)
+    d.scan_annotations(mut s, page)
+    if d.exceeded { fail .TooLarge }
+    let Scan { out, .. } = move s
+    out
+}
+
+/// One stream to its end, or to where it is damaged. What it leaves open is closed.
+fn Document.scan(mut d: Document, mut s: Scan, data: [u8], scope: u32, start: State, depth: u64) {
+    let c = Content.new()
+    let state = start
+    let saved: Vec<State> = []
+    let marked: u64 = 0
+    // Each stream builds paths of its own.
+    let outer = std.mem.take(mut s.path)
+    loop {
+        let op = c.next(data, d.resources.words) catch { BadSyntax {} => break }
+        if !d.count_operator() { break }
+        match op {
+            .End => break,
+            .MoveTo | .LineTo | .CurveTo | .CurveFromHere | .CurveToEnd | .ClosePath | .Rectangle => build(mut s.path, op, c.args, mut state),
+            .Stroke => s.paint(0),
+            .CloseStroke => { s.path.push(CLOSE); s.paint(1) },
+            .Fill => s.paint(2),
+            .EvenOddFill => s.paint(3),
+            .FillStroke => s.paint(4),
+            .EvenOddFillStroke => s.paint(5),
+            .CloseFillStroke => { s.path.push(CLOSE); s.paint(6) },
+            .CloseEvenOddFillStroke => { s.path.push(CLOSE); s.paint(7) },
+            .EndPath => s.paint(8),
+            .Save => { saved.push(state); s.emit(); s.out.save() },
+            .Restore => { state = saved.pop() ?? state; s.emit(true); s.out.restore() },
+            .Transform => if !c.has_dictionary() {
+                s.emit()
+                if c.all_numbers() { s.out.transform(c.values()) }
+            },
+            .LineWidth => if c.is_number(0) { s.emit(); s.out.line_width(c.args[0].value.abs()) },
+            .Dash => if c.is_number(1) && c.args[0].kind == .Array { s.emit() },
+            .TextMatrix | .RenderMode => s.emit(),
+            .EndText => s.emit(true),
+            .Style | .Clip | .BeginText | .CharSpacing | .WordSpacing | .HorizontalScale | .Leading | .Rise | .MoveText | .MoveTextSetLeading
+            | .NextLine | .GlyphWidth => if !c.has_dictionary() { s.emit() },
+            .Font => {
+                let font = d.font_named(scope, c.name(data, 0) ?? "")
+                s.announce(font)
+                s.emit()
+                state.font = true
+                s.out.font(font)
+            },
+            // Without a font, pdf.js drops the text.
+            .ShowText => if state.font { s.emit() },
+            .ShowSpacedText => if state.font { if c.args[0].kind != .Array { break }; s.emit() },
+            .NextLineShowText => if state.font { s.emit(); s.emit() },
+            .SpacedNextLineShowText => if state.font { for _ in 0..4 { s.emit() } },
+            .FillSpace | .StrokeSpace => {
+                let space = if c.name(data, 0) is .Some(name) { d.space_named(scope, name) } else { GRAY }
+                if op == .FillSpace { state.fill = space; state.fill_set = true } else { state.stroke = space; state.stroke_set = true }
+            },
+            .FillColour | .StrokeColour => if c.all_numbers() {
+                s.emit()
+                let fill = op == .FillColour
+                s.out.colour(fill, colour_in(d.resources.spaces, if fill { state.fill } else { state.stroke }, c.values()))
+            },
+            .FillGray | .StrokeGray | .FillRgb | .StrokeRgb | .FillCmyk | .StrokeCmyk => if c.all_numbers() {
+                let space = match op { .FillGray | .StrokeGray => GRAY, .FillRgb | .StrokeRgb => RGB, _ => CMYK }
+                let fill = op == .FillGray || op == .FillRgb || op == .FillCmyk
+                if fill { state.fill = space; state.fill_set = true } else { state.stroke = space; state.stroke_set = true }
+                s.emit()
+                s.out.colour(fill, colour_in(d.resources.spaces, space, c.values()))
+            },
+            .FillColourN | .StrokeColourN => {
+                let fill = op == .FillColourN
+                let space = if fill { state.fill } else { state.stroke }
+                if !(if fill { state.fill_set } else { state.stroke_set }) {
+                    s.emit()
+                    if c.all_numbers() { s.out.colour(fill, colour_in(d.resources.spaces, GRAY, c.values())) }
+                } else if space == PATTERN {
+                    if c.args.is_empty() { continue }
+                    let .Some(name) = c.name(data, c.args.len() - 1) else { break }
+                    if !d.has_pattern(scope, name) { break }
+                    s.emit()
+                } else if c.all_numbers() {
+                    s.emit()
+                    s.out.colour(fill, colour_in(d.resources.spaces, space, c.values()))
+                }
+            },
+            .Shading => if c.name(data, 0) is .Some(name) { if d.has_shading(scope, name) { s.emit() } },
+            .GraphicsState => if c.name(data, 0) is .Some(name) { d.scan_state(mut s, scope, name, mut state, depth) },
+            .XObject => if c.name(data, 0) is .Some(name) { d.scan_object(mut s, scope, name, state, depth) },
+            .InlineImage => d.scan_inline(mut s, c.image, data),
+            .Point => {},
+            .BeginMarked => if !c.has_dictionary() { marked += 1; s.emit(); s.out.marked_begin([]) },
+            .BeginMarkedWith => {
+                marked += 1
+                s.emit()
+                let layers: Vec<u32> = []
+                if c.name(data, 0) is .Some("OC") { if c.name(data, 1) is .Some(name) { layers = d.layers_named(scope, name) } }
+                s.out.marked_begin(layers)
+            },
+            .EndMarked => if marked > 0 { marked -= 1; s.emit(); s.out.marked_end() },
+        }
+    }
+    for _ in 0..marked { s.emit(); s.out.marked_end() }
+    for _ in 0..saved.len() { s.emit(true); s.out.restore() }
+    s.path = move outer
+}
+
+@inline
+priv fn Scan.paint(mut s: Scan, paint: u8) {
+    if !s.path.is_empty() { s.out.path(paint, s.path, s.out.operators) }
+    s.path.clear()
+    s.emit()
+}
+
+@inline
+priv fn push_point(mut path: Vec<f32>, x: f64, y: f64) { path.push(x.to_f32()); path.push(y.to_f32()) }
+
+/// The pieces of a path in numbers, as pdf.js's `buildPath` gathers them.
+priv fn build(mut path: Vec<f32>, op: Op, args: [Operand], mut state: State) {
+    match op {
+        .MoveTo | .LineTo => {
+            path.push(if op == .MoveTo { MOVE } else { LINE })
+            push_point(mut path, args[0].value, args[1].value)
+            state.x = args[0].value
+            state.y = args[1].value
+        },
+        .CurveTo => {
+            path.push(CURVE)
+            for i in 0..3 { push_point(mut path, args[i * 2].value, args[i * 2 + 1].value) }
+            state.x = args[4].value
+            state.y = args[5].value
+        },
+        .CurveFromHere | .CurveToEnd => {
+            path.push(CURVE)
+            if op == .CurveFromHere { push_point(mut path, state.x, state.y) }
+            push_point(mut path, args[0].value, args[1].value)
+            push_point(mut path, args[2].value, args[3].value)
+            if op == .CurveToEnd { push_point(mut path, args[2].value, args[3].value) }
+            state.x = args[2].value
+            state.y = args[3].value
+        },
+        .Rectangle => {
+            let x = args[0].value
+            let y = args[1].value
+            let right = x + args[2].value
+            let top = y + args[3].value
+            path.push(MOVE)
+            push_point(mut path, x, y)
+            // A side of nothing makes a line of it.
+            if args[2].value != 0.0 && args[3].value != 0.0 { path.push(LINE); push_point(mut path, right, y) }
+            path.push(LINE)
+            push_point(mut path, right, top)
+            if args[2].value != 0.0 && args[3].value != 0.0 { path.push(LINE); push_point(mut path, x, top) }
+            path.push(CLOSE)
+            state.x = x
+            state.y = y
+        },
+        _ => path.push(CLOSE),
+    }
+}

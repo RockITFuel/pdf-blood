@@ -1,0 +1,291 @@
+/// The tokens and objects of a PDF file, read as leniently as pdf.js reads them (`Lexer` and `Parser` in pdf.worker.mjs).
+namespace pdf.read
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// No page tree can be found, also not by searching the file for objects.
+    NotPdf
+    Encrypted
+    NoSuchPage
+    /// It asks for more than the `Limits` allow. Nothing is given then, rather than a part without a word.
+    TooLarge
+}
+
+/// The bytes at this place are no PDF. Only used within the reader: a damaged file is read as far as it goes.
+@derive(Copy, Eq, Show)
+struct BadSyntax {}
+
+/// 1 for white space, 2 for a delimiter, 0 for the rest.
+priv const CLASS: [u8; 256] = [
+    1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 0, 0, 0, 2, 0, 0, 2, 2, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+/// Arrays and dictionaries in one another: no real file comes near it, and a hostile one would use up the stack.
+priv const MAX_DEPTH: u64 = 100
+
+priv enum Token {
+    End
+    Number(f64)
+    Text(Vec<u8>)
+    Name(str)
+    /// Anything else, brackets too, by its place.
+    Word { from: u64, to: u64 }
+}
+
+@inline
+priv fn is_space(b: u8) -> bool { CLASS[b.to_u64()] == 1 }
+
+@inline
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// The byte at `at`, or 256 past the end.
+@inline
+priv fn peek(data: [u8], at: u64) -> u32 { if at < data.len() { data[at].to_u32() } else { 256 } }
+
+priv fn starts_at(data: [u8], at: u64, text: [u8]) -> bool {
+    at <= data.len() && text.len() <= data.len() - at && std.bytes.eq(data[at..at + text.len()], text)
+}
+
+priv fn hex_value(b: u32) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some((b - '0').to_u8()) }
+    else if b >= 'a' && b <= 'f' { .Some((b - 'a' + 10).to_u8()) }
+    else if b >= 'A' && b <= 'F' { .Some((b - 'A' + 10).to_u8()) }
+    else { .None }
+}
+
+/// Past white space and comments.
+priv fn skip_space(data: [u8], mut at: u64) {
+    while at < data.len() {
+        if is_space(data[at]) { at += 1 }
+        else if data[at] == '%' { while at < data.len() && data[at] != '\n' && data[at] != '\r' { at += 1 } }
+        else { return }
+    }
+}
+
+/// A number as `Lexer.getNumber` computes it: the digits as one whole number, divided once. A second dot ends it, a minus
+/// inside is skipped, and a sign or dot alone is 0.
+priv fn scan_number(data: [u8], mut at: u64) -> f64 fails { BadSyntax } {
+    let negative = false
+    let divide_by: f64 = 0.0
+    if peek(data, at) == '-' {
+        negative = true
+        at += 1
+        if peek(data, at) == '-' { at += 1 }
+    } else if peek(data, at) == '+' { at += 1 }
+    while peek(data, at) == '\n' || peek(data, at) == '\r' { at += 1 }
+    if peek(data, at) == '.' {
+        divide_by = 10.0
+        at += 1
+    }
+    let first = peek(data, at)
+    if first < '0' || first > '9' {
+        if first == ' ' || first == '\t' || first == '\r' || first == '\n' || first == '(' || first == '<' || first == 256 { return 0.0 }
+        fail BadSyntax {}
+    }
+    let base = (first - '0').to_f64()
+    at += 1
+    while at < data.len() {
+        let b = data[at]
+        if is_digit(b) {
+            if divide_by != 0.0 { divide_by *= 10.0 }
+            base = base * 10.0 + (b - '0').to_f64()
+        } else if b == '.' {
+            if divide_by == 0.0 { divide_by = 1.0 } else { break }
+        } else if b != '-' { break }
+        at += 1
+    }
+    let value = if divide_by != 0.0 { base / divide_by } else { base }
+    if negative { -value } else { value }
+}
+
+/// A string from its `(`; without its `)` it runs to the end.
+priv fn scan_string(data: [u8], mut at: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let depth: u64 = 1
+    at += 1
+    while at < data.len() {
+        let b = data[at]
+        at += 1
+        if b == '(' { depth += 1 }
+        if b == ')' {
+            depth -= 1
+            if depth == 0 { return out }
+        }
+        if b != '\\' { out.push(b); continue }
+        if at >= data.len() { return out }
+        let escaped = data[at]
+        at += 1
+        match escaped {
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'b' => out.push(8),
+            'f' => out.push(12),
+            '\r' => if peek(data, at) == '\n' { at += 1 },
+            '\n' => {},
+            '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' => {
+                let value = (escaped - '0').to_u32()
+                for _ in 0..2 {
+                    let next = peek(data, at)
+                    if next < '0' || next > '7' { break }
+                    value = value * 8 + next - '0'
+                    at += 1
+                }
+                out.push((value & 255).to_u8())
+            },
+            _ => out.push(escaped),
+        }
+    }
+    out
+}
+
+/// A hex string from its `<`; what is no hex digit is skipped.
+priv fn scan_hex(data: [u8], mut at: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let high: Option<u8> = .None
+    at += 1
+    while at < data.len() {
+        let b = data[at]
+        at += 1
+        if b == '>' { break }
+        let .Some(digit) = hex_value(b.to_u32()) else { continue }
+        if high is .Some(first) {
+            out.push(first * 16 + digit)
+            high = .None
+        } else { high = .Some(digit) }
+    }
+    if high is .Some(first) { out.push(first * 16) }
+    out
+}
+
+/// A name from its `/`, `#XX` decoded.
+priv fn scan_name(data: [u8], mut at: u64) -> str {
+    let out: str = ""
+    at += 1
+    while at < data.len() && CLASS[data[at].to_u64()] == 0 {
+        if data[at] == '#' {
+            if hex_value(peek(data, at + 1)) is .Some(high) {
+                if hex_value(peek(data, at + 2)) is .Some(low) {
+                    std.text.push_scalar(mut out, (high * 16 + low).to_u32())
+                    at += 3
+                    continue
+                }
+            }
+        }
+        std.text.push_scalar(mut out, data[at].to_u32())
+        at += 1
+    }
+    out
+}
+
+priv fn next_token(data: [u8], mut at: u64) -> Token fails { BadSyntax } {
+    skip_space(data, mut at)
+    if at >= data.len() { return .End }
+    let b = data[at]
+    let from = at
+    if is_digit(b) || b == '-' || b == '+' || b == '.' { return .Number(scan_number(data, mut at)?) }
+    match b {
+        '(' => .Text(scan_string(data, mut at)),
+        '/' => .Name(scan_name(data, mut at)),
+        '<' if peek(data, at + 1) != '<' => .Text(scan_hex(data, mut at)),
+        ')' => fail BadSyntax {},
+        '<' => { at += 2; .Word { from, to: at } },
+        '>' if peek(data, at + 1) == '>' => { at += 2; .Word { from, to: at } },
+        '>' | '[' | ']' | '{' | '}' => { at += 1; .Word { from, to: at } },
+        _ => {
+            while at < data.len() && CLASS[data[at].to_u64()] == 0 { at += 1 }
+            .Word { from, to: at }
+        },
+    }
+}
+
+/// Whether the next token is this word; then it is read.
+priv fn take_word(data: [u8], mut at: u64, word: [u8]) -> bool {
+    let next = at
+    skip_space(data, mut next)
+    let after = next + word.len()
+    if !starts_at(data, next, word) { return false }
+    // Not the start of a longer word; a bracket ends by itself.
+    if CLASS[word[word.len() - 1].to_u64()] == 0 && after < data.len() && CLASS[data[after].to_u64()] == 0 { return false }
+    at = after
+    true
+}
+
+/// Digits only, for the tables where nothing else may stand.
+priv fn take_digits(data: [u8], mut at: u64) -> Option<u64> {
+    skip_space(data, mut at)
+    let from = at
+    let value: u64 = 0
+    while at < data.len() && is_digit(data[at]) {
+        if at - from >= 18 { return .None }
+        value = value * 10 + (data[at] - '0').to_u64()
+        at += 1
+    }
+    if at == from { .None } else { .Some(value) }
+}
+
+/// `5 0 R`, when that is what stands there.
+priv fn take_reference(data: [u8], mut at: u64) -> Option<pdf.object.Object> {
+    if at >= data.len() || !is_digit(data[at]) { return .None }
+    let next = at
+    let .Some(number) = take_digits(data, mut next) else { return .None }
+    let .Some(generation) = take_digits(data, mut next) else { return .None }
+    if number > 0xffff_ffff || generation > 0xffff_ffff || !take_word(data, mut next, b"R") { return .None }
+    at = next
+    .Some(.Ref { number: number.to_u32(), generation: generation.to_u32() })
+}
+
+/// The object at `at`. With `partial`, what the end of the data cuts off is given as far as it goes. A word that is no
+/// object, as in a damaged file, reads as null.
+priv fn parse_object(data: [u8], mut at: u64, partial: bool = false, depth: u64 = 0) -> pdf.object.Object fails { BadSyntax } {
+    if depth > MAX_DEPTH { fail BadSyntax {} }
+    skip_space(data, mut at)
+    if take_reference(data, mut at) is .Some(reference) { return reference }
+    match move next_token(data, mut at)? {
+        .End => fail BadSyntax {},
+        .Number(value) => .Number(value),
+        .Text(bytes) => .Text { bytes, hex: false },
+        .Name(name) => .Name(name),
+        .Word { from, to } => {
+            let word = data[from..to]
+            if std.bytes.eq(word, b"<<") { return .Dictionary(parse_dict(data, mut at, partial, depth)?) }
+            if std.bytes.eq(word, b"[") { return .Array(parse_array(data, mut at, partial, depth)?) }
+            if std.bytes.eq(word, b"true") { .Bool(true) } else if std.bytes.eq(word, b"false") { .Bool(false) } else { .Null }
+        },
+    }
+}
+
+/// From behind its `[`.
+priv fn parse_array(data: [u8], mut at: u64, partial: bool, depth: u64) -> Vec<pdf.object.Object> fails { BadSyntax } {
+    let items: Vec<pdf.object.Object> = []
+    loop {
+        skip_space(data, mut at)
+        if at >= data.len() { if partial { return items } else { fail BadSyntax {} } }
+        if data[at] == ']' { at += 1; return items }
+        items.push(parse_object(data, mut at, partial, depth + 1)?)
+    }
+}
+
+/// From behind its `<<`. What stands where a key should is skipped.
+priv fn parse_dict(data: [u8], mut at: u64, partial: bool, depth: u64) -> pdf.object.Dict fails { BadSyntax } {
+    let d = pdf.object.Dict.new()
+    loop {
+        skip_space(data, mut at)
+        if at >= data.len() { if partial { return d } else { fail BadSyntax {} } }
+        if starts_at(data, at, b">>") { at += 2; return d }
+        if data[at] != '/' { let _ = next_token(data, mut at)?; continue }
+        let key = scan_name(data, mut at)
+        skip_space(data, mut at)
+        if starts_at(data, at, b">>") || at >= data.len() { continue }
+        // Pushed, not set: a hostile dictionary of a million keys would take a million searches.
+        d.values.push(parse_object(data, mut at, partial, depth + 1)?)
+        d.keys.push(key)
+    }
+}

@@ -1,0 +1,92 @@
+/// Which fonts a document has. Two dictionaries can be one font: pdf.js then gives them one name, and so does this.
+namespace pdf.read
+
+struct FontEntry { dict: pdf.object.Dict, name: str, font: Font, loaded: bool }
+
+/// Stands in for a font that a page names and the file does not have.
+priv const FALLBACK_FONT: u32 = 0
+/// A font that cannot be read: its text is left out.
+const BROKEN_FONT: u32 = 1
+
+fn builtin_fonts() -> Vec<FontEntry> {
+    let fallback = pdf.object.Dict.new()
+    fallback.set("Subtype", pdf.object.Object.name("FallbackType"))
+    fallback.set("BaseFont", pdf.object.Object.name("Helvetica"))
+    fallback.set("Encoding", pdf.object.Object.name("WinAnsiEncoding"))
+    [FontEntry { dict: fallback, name: "Helvetica", font: Font.broken(), loaded: false }, FontEntry { dict: pdf.object.Dict.new(), name: "", font: Font.broken(), loaded: true }]
+}
+
+/// The name of a font as the file gives it, with the tag of a subset: `ABCDEF+Arial`.
+pub fn Document.font_name(d: Document, font: u32) -> str { d.resources.fonts[font.to_u64()].name.clone() }
+
+fn Document.font_named(mut d: Document, scope: u32, name: str) -> u32 {
+    if d.resources.scopes[scope.to_u64()].fonts.get_view(name) is .Some(known) { return known.to_owned() }
+    let raw = d.named(scope, "Font", name)
+    let font = d.font_of(raw, scope, name)
+    d.resources.scopes[scope.to_u64()].fonts.insert(name.clone(), font)
+    font
+}
+
+fn Document.font_of(mut d: Document, raw: pdf.object.Object, scope: u32, name: str) -> u32 {
+    if raw is .Ref { number, .. } { if d.resources.font_of_object.get_view(number) is .Some(known) { return known.to_owned() } }
+    let .Dictionary(dict) = d.resolve(raw) else { return FALLBACK_FONT }
+    let font = d.add_font(dict, raw, scope, name)
+    if raw is .Ref { number, .. } { d.resources.font_of_object.insert(number, font) }
+    font
+}
+
+priv fn Document.add_font(mut d: Document, dict: pdf.object.Dict, raw: pdf.object.Object, scope: u32, name: str) -> u32 {
+    let .Some(kind) = d.name(dict, "Subtype") else { return BROKEN_FONT }
+    let inner = dict.clone()
+    if kind == "Type0" {
+        let .Some(descendant) = d.descendant(dict) else { return BROKEN_FONT }
+        if d.name(descendant, "Subtype").is_none() { return BROKEN_FONT }
+        inner = descendant
+    }
+    let key = d.font_key(dict, inner, kind == "Type0")
+    if key.is_empty() { key = std.bytes.of_str("$scope/$name/$raw") }
+    if d.resources.font_of_key.get_view(key) is .Some(known) { return known.to_owned() }
+    let font = d.resources.fonts.len().to_u32()
+    let shown = d.shown_name(inner, kind)
+    d.resources.fonts.push(FontEntry { dict: dict.clone(), name: shown, font: Font.broken(), loaded: false })
+    d.resources.font_of_key.insert(move key, font)
+    font
+}
+
+/// The font inside a composite one.
+fn Document.descendant(mut d: Document, dict: pdf.object.Dict) -> Option<pdf.object.Dict> {
+    let value = d.get(dict, "DescendantFonts")
+    if value is .Array(items) { value = if items.is_empty() { .Null } else { d.resolve(items[0]) } }
+    match move value { .Dictionary(found) => .Some(found), _ => .None }
+}
+
+/// As the hash of `preEvaluateFont`, within one descriptor. Empty without a descriptor: then a font is only itself.
+priv fn Document.font_key(mut d: Document, dict: pdf.object.Dict, inner: pdf.object.Dict, composite: bool) -> Vec<u8> {
+    let .Some(.Ref { number, .. }) = inner.get_view("FontDescriptor") else { return [] }
+    if d.object(number) is .Null { return [] }
+    let out = std.bytes.Bytes.new()
+    out.push_str("$number $composite ${d.whole(inner, "FirstChar") ?? -1} ${d.whole(inner, "LastChar") ?? -1} ")
+    if dict.get_view("Encoding") is .Some(encoding) { pdf.object.push_object(mut out, encoding) }
+    let map = if inner.has("ToUnicode") { inner.get_view("ToUnicode") } else { dict.get_view("ToUnicode") }
+    if map is .Some(.Ref { number: at, .. }) { if d.stream(at) is .Some(span) { out.push_bytes(std.crypto.md5(d.data[span.from..span.to])) } }
+    for name in ["Widths", "W"] {
+        let widths = if inner.has(name) { d.get(inner, name) } else { d.get(dict, name) }
+        out.push_byte(' ')
+        pdf.object.push_object(mut out, widths)
+    }
+    if inner.get_view("CIDToGIDMap") is .Some(places) { pdf.object.push_object(mut out, places) }
+    out.into_vec()
+}
+
+/// The descriptor's name, unless the font's own says more.
+fn Document.shown_name(mut d: Document, dict: pdf.object.Dict, kind: str) -> str {
+    let own = d.font_text(dict, "BaseFont")
+    let .Some(descriptor) = d.dict(dict, "FontDescriptor") else { return if kind == "Type3" { kind.clone() } else { own.replace(",", "-").replace("_", "-").replace(" ", "") } }
+    let named = d.font_text(descriptor, "FontName")
+    if kind == "Type3" { return if named.is_empty() { kind.clone() } else { named } }
+    if named.is_empty() || (!own.is_empty() && own != named && (own.starts_with(named) || (pdf.object.standard_font(named).is_none() && pdf.object.standard_font(own).is_some()))) { own } else { named }
+}
+
+fn Document.font_text(mut d: Document, dict: pdf.object.Dict, key: str) -> str {
+    match move d.get(dict, key) { .Name(name) => name, .Text { bytes, .. } => std.text.from_utf8_lossy(bytes), _ => "" }
+}

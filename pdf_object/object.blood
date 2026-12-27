@@ -1,0 +1,64 @@
+/// The nine kinds of PDF object. A name is text with one character per byte (Latin-1), as pdf.js keeps it.
+namespace pdf.object
+
+@derive(Eq, Show)
+pub enum Object {
+    Null
+    Bool(bool)
+    Number(f64)
+    Name(str)
+    Text { bytes: Vec<u8>, hex: bool = false }
+    Array(Vec<Object>)
+    Dictionary(Dict)
+    Ref { number: u32, generation: u32 = 0 }
+    Stream { dict: Dict, data: Vec<u8> }
+}
+
+/// Keeps the order the keys were set in: a file is written in that order. A key that stands twice in a file has its last value.
+@derive(Eq, Show)
+pub struct Dict { pub keys: Vec<str>, pub values: Vec<Object> }
+
+pub fn Dict.new() -> Dict { Dict { keys: [], values: [] } }
+
+pub fn Dict.position(d: Dict, key: str) -> Option<u64> {
+    let i = d.keys.len()
+    while i > 0 {
+        i -= 1
+        if d.keys[i] == key { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Dict.has(d: Dict, key: str) -> bool { d.position(key).is_some() }
+
+pub fn Dict.get_view(d: Dict, key: str) -> Option<view Object> {
+    if d.position(key) is .Some(i) { .Some(d.values[i]) } else { .None }
+}
+
+/// Replaces a value where it stands, or adds the key at the end.
+pub fn Dict.set(mut d: Dict, key: str, move value: Object) {
+    if d.position(key) is .Some(i) { d.values[i] = move value } else {
+        d.keys.push(key.clone())
+        d.values.push(move value)
+    }
+}
+
+pub fn Object.name(text: str) -> Object { Object.Name(text.clone()) }
+
+pub fn Object.reference(number: u32) -> Object { Object.Ref { number, generation: 0 } }
+
+pub fn Object.numbers(values: [f64]) -> Object {
+    let items: Vec<Object> = Vec.with_capacity(values.len())
+    for value in values { items.push(Object.Number(value)) }
+    Object.Array(items)
+}
+
+pub fn Object.as_number(o: Object) -> Option<f64> { match o { .Number(value) => .Some(value), _ => .None } }
+
+/// A whole number, or `None`: an integer in PDF may be written as `5` or `5.0`.
+pub fn Object.as_whole(o: Object) -> Option<i64> {
+    let .Number(value) = o else { return .None }
+    if value.trunc() == value && value.abs() < 9_007_199_254_740_992.0 { .Some(value.to_i64()) } else { .None }
+}
+
+pub fn Object.is_name(o: Object, text: str) -> bool { match o { .Name(name) => name == text, _ => false } }
