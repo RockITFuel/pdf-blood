@@ -2,6 +2,10 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
+> [!WARNING]
+> **Experimental AI slop — not production software.**
+> This is an AI-generated experiment put online as-is in case anyone wants to waste some tokens exploring or building on it. Expect rough edges and no maintenance guarantees.
+
 Pure-[Blood](https://github.com/anomalyco/blood) (`0.0.25`) PDF reader (positioned text, vector drawings, CMaps, damaged-file repair), PDF writer (text, lines, rectangles, multi-page tables), and PDF cipher primitives — a zero-dependency, zero-FFI [PDF.js](https://github.com/mozilla/pdf.js) alternative for Blood.
 
 ## Packages
