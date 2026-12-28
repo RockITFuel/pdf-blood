@@ -1,0 +1,285 @@
+/// Standard Security Handler decryption (ISO 32000-1 §7.6.3 and ISO 32000-2 §7.6.4).
+/// Supports revisions 2-6 (RC4-40..128, AES-128, AES-256) with empty user passwords
+/// (owner-encrypted PDFs) or an explicit user/owner password.
+/// Design informed by ohernandezdev/pdfblood (MIT, Omar Hernandez).
+namespace pdf.read
+
+@derive(Copy, Eq, Show)
+enum Cipher { Identity, Rc4, Aes128, Aes256 }
+
+struct Security {
+    stream_cipher: Cipher
+    string_cipher: Cipher
+    encrypt_metadata: bool
+    encrypt_object: Option<u32>
+    key: Vec<u8>
+    tables: pdf_crypt.Tables
+}
+
+priv struct EncryptParams {
+    v: i64
+    r: i64
+    length: Option<i64>
+    p: i64
+    o: Vec<u8>
+    u: Vec<u8>
+    oe: Vec<u8>
+    ue: Vec<u8>
+    stream_cipher: Cipher
+    string_cipher: Cipher
+    encrypt_metadata: bool
+    id0: Vec<u8>
+}
+
+priv const PASSWORD_PADDING: [u8; 32] = b"\x28\xbf\x4e\x5e\x4e\x75\x8a\x41\x64\x00\x4e\x56\xff\xfa\x01\x08\x2e\x2e\x00\xb6\xd0\x68\x3e\x80\x2f\x0c\xa9\xfe\x64\x53\x69\x7a"
+
+/// Reads the trailer's `/Encrypt` dictionary and unlocks the document with `password`
+/// (empty by default, which opens owner-only encrypted PDFs automatically).
+fn Document.init_security(mut d: Document, password: [u8]) fails { Error } {
+    d.security = .None
+    let trailer = d.trailer.clone()
+    let .Some(raw_encrypt) = trailer.get_view("Encrypt") else { return }
+    let encrypt_object: Option<u32> = if raw_encrypt is .Ref { number, .. } { .Some(number) } else { .None }
+    let .Some(enc) = d.dict(trailer, "Encrypt") else { return }
+
+    let filter = d.name(enc, "Filter") ?? ""
+    if filter != "Standard" { fail .Encrypted }
+
+    let v = d.whole(enc, "V") ?? 0
+    let r = d.whole(enc, "R") ?? 0
+    let known = ((v == 1 || v == 2) && (r == 2 || r == 3)) || (v == 4 && r == 4) || (v == 5 && (r == 5 || r == 6))
+    if !known { fail .Encrypted }
+
+    let length = d.whole(enc, "Length")
+    let p = d.whole(enc, "P") ?? 0
+    let o = d.bytes_of(enc, "O")
+    let u = d.bytes_of(enc, "U")
+    let oe = d.bytes_of(enc, "OE")
+    let ue = d.bytes_of(enc, "UE")
+    let encrypt_metadata = match d.get(enc, "EncryptMetadata") { .Bool(flag) => flag, _ => true }
+
+    let id0: Vec<u8> = []
+    if d.array(trailer, "ID") is .Some(ids) {
+        if !ids.is_empty() {
+            if move d.resolve(ids[0]) is .Text { bytes, .. } { id0 = bytes }
+        }
+    }
+
+    let stream_cipher = Cipher.Rc4
+    let string_cipher = Cipher.Rc4
+    let cf_key_bytes: Option<u64> = .None
+    if v >= 4 {
+        let cf = d.dict(enc, "CF") ?? pdf.object.Dict.new()
+        let stm_name = d.name(enc, "StmF") ?? "Identity"
+        let str_name = d.name(enc, "StrF") ?? "Identity"
+        let (sc, sl) = d.crypt_filter(cf, stm_name)?
+        let (tc, tl) = d.crypt_filter(cf, str_name)?
+        stream_cipher = sc
+        string_cipher = tc
+        if sl.is_some() { cf_key_bytes = sl } else if tl.is_some() { cf_key_bytes = tl }
+        if v == 5 && ((stream_cipher != .Aes256 && stream_cipher != .Identity) || (string_cipher != .Aes256 && string_cipher != .Identity)) {
+            fail .Encrypted
+        }
+        if v == 4 && (stream_cipher == .Aes256 || string_cipher == .Aes256) {
+            fail .Encrypted
+        }
+    }
+
+    let key_bytes: u64 = 32
+    if v == 1 || v == 2 {
+        let bits = length ?? 40
+        if r >= 3 && bits < 40 { fail .Encrypted }
+        let clamped = if r == 2 { 40 } else if bits > 128 { 128 } else { bits }
+        key_bytes = (clamped / 8).to_u64()
+    } else if v == 4 {
+        if length is .Some(bits) {
+            if bits < 40 { fail .Encrypted }
+            key_bytes = (std.num.min(bits, 128) / 8).to_u64()
+        } else if cf_key_bytes is .Some(bytes) {
+            key_bytes = std.num.clamp(bytes, 5, 16)
+        } else {
+            key_bytes = 16
+        }
+    }
+
+    if o.len() < 32 || u.len() < 32 || (v == 5 && (o.len() < 48 || u.len() < 48 || oe.len() < 32 || ue.len() < 32)) {
+        fail .Encrypted
+    }
+
+    let params = EncryptParams { v, r, length, p, o, u, oe, ue, stream_cipher, string_cipher, encrypt_metadata, id0 }
+    let tables = pdf_crypt.Tables.new()
+    let key: Option<Vec<u8>> = if v == 5 {
+        let limit = std.num.min(password.len(), 127)
+        unlock_v5(tables, params, password[0..limit])
+    } else {
+        let found = unlock_user(params, password, key_bytes)
+        if found.is_none() { found = unlock_owner(params, password, key_bytes) }
+        found
+    }
+
+    let .Some(file_key) = move key else { fail .Encrypted }
+    d.security = .Some(Security { stream_cipher, string_cipher, encrypt_metadata, encrypt_object, key: file_key, tables })
+}
+
+priv fn Document.bytes_of(mut d: Document, dict: pdf.object.Dict, key: str) -> Vec<u8> {
+    match move d.get(dict, key) { .Text { bytes, .. } => bytes, _ => [] }
+}
+
+priv fn Document.crypt_filter(mut d: Document, cf: pdf.object.Dict, name: str) -> (Cipher, Option<u64>) fails { Error } {
+    if name == "Identity" { return (.Identity, .None) }
+    let .Some(entry) = d.dict(cf, name) else { fail .Encrypted }
+    let method = d.name(entry, "CFM") ?? "None"
+    let cipher = match method {
+        "None" => Cipher.Identity,
+        "V2" => Cipher.Rc4,
+        "AESV2" => Cipher.Aes128,
+        "AESV3" => Cipher.Aes256,
+        _ => fail .Encrypted,
+    }
+    let len: Option<u64> = if d.whole(entry, "Length") is .Some(n) {
+        if n > 0 && n <= 32 { .Some(n.to_u64()) } else { .None }
+    } else { .None }
+    (cipher, len)
+}
+
+priv fn push_slice(mut out: Vec<u8>, data: [u8]) { for b in data { out.push(b) } }
+
+priv fn pad_password(password: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(32)
+    let take = std.num.min(password.len(), 32)
+    push_slice(mut out, password[0..take])
+    let pad = 32 - out.len()
+    if pad > 0 { push_slice(mut out, PASSWORD_PADDING[0..pad]) }
+    out
+}
+
+priv fn xor_key(key: [u8], value: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(key.len())
+    for b in key { out.push(b ^ value) }
+    out
+}
+
+/// ISO 32000-1 Algorithm 2: derives the file encryption key from a user password.
+priv fn derive_file_key(params: EncryptParams, password: [u8], key_bytes: u64) -> Vec<u8> {
+    let input = pad_password(password)
+    push_slice(mut input, params.o[0..32])
+    let p = params.p.to_u64()
+    for i in 0u64..4 { input.push(((p >> (8 * i)) & 255).to_u8()) }
+    push_slice(mut input, params.id0)
+    if params.r >= 4 && !params.encrypt_metadata {
+        for _ in 0..4 { input.push(255) }
+    }
+    let digest = std.crypto.md5(input)
+    if params.r >= 3 {
+        for _ in 0..50 { digest = std.crypto.md5(digest[0..key_bytes]) }
+    }
+    digest[0..key_bytes].to_vec()
+}
+
+/// ISO 32000-1 Algorithms 4-6: checks whether `password` is the user password.
+priv fn unlock_user(params: EncryptParams, password: [u8], key_bytes: u64) -> Option<Vec<u8>> {
+    let key = derive_file_key(params, password, key_bytes)
+    if params.r == 2 {
+        let check = pdf_crypt.rc4(key, PASSWORD_PADDING[0..])
+        if std.bytes.eq(check, params.u[0..32]) { return .Some(move key) }
+        return .None
+    }
+    let input: Vec<u8> = Vec.with_capacity(32 + params.id0.len())
+    push_slice(mut input, PASSWORD_PADDING[0..])
+    push_slice(mut input, params.id0)
+    let data = std.crypto.md5(input).to_vec()
+    for i in 0u64..20 { data = pdf_crypt.rc4(xor_key(key, i.to_u8()), data) }
+    if std.bytes.eq(data, params.u[0..16]) { .Some(move key) } else { .None }
+}
+
+/// ISO 32000-1 Algorithms 3 and 7: recovers the user password from the owner password.
+priv fn unlock_owner(params: EncryptParams, password: [u8], key_bytes: u64) -> Option<Vec<u8>> {
+    let digest = std.crypto.md5(pad_password(password))
+    if params.r >= 3 {
+        for _ in 0..50 { digest = std.crypto.md5(digest[0..]) }
+    }
+    let key = digest[0..key_bytes]
+    let data = params.o[0..32].to_vec()
+    if params.r == 2 {
+        data = pdf_crypt.rc4(key, data)
+    } else {
+        for i in 0u64..20 { data = pdf_crypt.rc4(xor_key(key, (19 - i).to_u8()), data) }
+    }
+    unlock_user(params, data, key_bytes)
+}
+
+priv fn hash_v5(tables: pdf_crypt.Tables, revision: i64, password: [u8], salt: [u8], extra: [u8]) -> Vec<u8> {
+    if revision >= 6 { return pdf_crypt.hash_password(tables, password, salt, extra) }
+    let input: Vec<u8> = Vec.with_capacity(password.len() + salt.len() + extra.len())
+    push_slice(mut input, password)
+    push_slice(mut input, salt)
+    push_slice(mut input, extra)
+    std.crypto.sha256(input).to_vec()
+}
+
+/// ISO 32000-2 Algorithms 2.A / 11 / 12: checks user and owner passwords for revisions 5 and 6.
+priv fn unlock_v5(tables: pdf_crypt.Tables, params: EncryptParams, password: [u8]) -> Option<Vec<u8>> {
+    let o = params.o[0..48]
+    let u = params.u[0..48]
+    let zero: [u8; 16] = [0; 16]
+    let user = hash_v5(tables, params.r, password, u[32..40], [])
+    if std.bytes.eq(user, u[0..32]) {
+        let k = hash_v5(tables, params.r, password, u[40..48], [])
+        return .Some(pdf_crypt.open_blocks(tables, k, zero[0..], params.ue[0..32]))
+    }
+    let owner = hash_v5(tables, params.r, password, o[32..40], u)
+    if std.bytes.eq(owner, o[0..32]) {
+        let k = hash_v5(tables, params.r, password, o[40..48], u)
+        return .Some(pdf_crypt.open_blocks(tables, k, zero[0..], params.oe[0..32]))
+    }
+    .None
+}
+
+/// Decrypts a single string or stream belonging to indirect object `num gen`.
+fn Security.decrypt_bytes(s: Security, cipher: Cipher, num: u32, gen: u32, data: [u8]) -> Vec<u8> {
+    if cipher == .Identity { return data.to_vec() }
+    if cipher == .Aes256 { return pdf_crypt.open_aes(s.tables, s.key, data) }
+    let input = s.key.clone()
+    input.push((num & 255).to_u8())
+    input.push(((num >> 8) & 255).to_u8())
+    input.push(((num >> 16) & 255).to_u8())
+    input.push((gen & 255).to_u8())
+    input.push(((gen >> 8) & 255).to_u8())
+    if cipher == .Aes128 { push_slice(mut input, b"sAlT") }
+    let digest = std.crypto.md5(input)
+    let n = std.num.min(s.key.len() + 5, 16)
+    if cipher == .Rc4 { pdf_crypt.rc4(digest[0..n], data) } else { pdf_crypt.open_aes(s.tables, digest[0..n], data) }
+}
+
+/// Recursively decrypts every string value inside a direct object parsed from indirect object `num gen`.
+fn Security.decrypt_object(s: Security, obj: pdf.object.Object, num: u32, gen: u32, depth: u64 = 0) -> pdf.object.Object {
+    if s.string_cipher == .Identity || depth > MAX_DEPTH { return obj.clone() }
+    match obj {
+        .Text { bytes, hex } => .Text { bytes: s.decrypt_bytes(s.string_cipher, num, gen, bytes), hex },
+        .Array(items) => {
+            let out: Vec<pdf.object.Object> = Vec.with_capacity(items.len())
+            for item in items { out.push(s.decrypt_object(item, num, gen, depth + 1)) }
+            .Array(out)
+        },
+        .Dictionary(dict) => {
+            let out = pdf.object.Dict.new()
+            for i in 0..dict.keys.len() {
+                out.keys.push(dict.keys[i].clone())
+                out.values.push(s.decrypt_object(dict.values[i], num, gen, depth + 1))
+            }
+            .Dictionary(out)
+        },
+        _ => obj.clone(),
+    }
+}
+
+/// Whether `span` is exempt from stream decryption (cross-reference stream, unencrypted metadata, or Identity Crypt filter).
+fn Security.should_decrypt_stream(s: Security, dict: pdf.object.Dict, num: u32) -> bool {
+    if s.stream_cipher == .Identity { return false }
+    if s.encrypt_object == Option<u32>.Some(num) { return false }
+    if dict.get_view("Type") is .Some(kind) {
+        if kind.is_name("XRef") { return false }
+        if !s.encrypt_metadata && kind.is_name("Metadata") { return false }
+    }
+    true
+}

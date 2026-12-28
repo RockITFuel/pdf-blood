@@ -50,6 +50,7 @@ fn Document.search(mut d: Document) {
     d.places.clear()
     d.packs = Map.new<u32, Pack>()
     d.trailer = pdf.object.Dict.new()
+    d.security = .None
     d.repaired = true
     let trailers: Vec<u64> = []
     let tables: Vec<u64> = []

@@ -6,16 +6,16 @@
 > **Experimental AI slop — not production software.**
 > This is an AI-generated experiment put online as-is in case anyone wants to waste some tokens exploring or building on it. Expect rough edges and no maintenance guarantees.
 
-Pure-[Blood](https://github.com/anomalyco/blood) (`0.0.25`) PDF reader (positioned text, vector drawings, CMaps, damaged-file repair), PDF writer (text, lines, rectangles, multi-page tables), and PDF cipher primitives — a zero-dependency, zero-FFI [PDF.js](https://github.com/mozilla/pdf.js) alternative for Blood.
+Pure-[Blood](https://github.com/anomalyco/blood) (`0.0.25`) PDF reader (positioned text, vector drawings, Standard Security Handler decryption, structured tables, Markdown output, scan/OCR-gate inspection, CMaps, damaged-file repair), PDF writer (text, lines, rectangles, multi-page tables), and PDF cipher primitives — a zero-dependency, zero-FFI [PDF.js](https://github.com/mozilla/pdf.js) alternative for Blood.
 
 ## Packages
 
 | Package | Folder | Dependencies | What it does |
 | --- | --- | --- | --- |
 | `pdf.object` | `pdf_object/` | None (pure Blood) | PDF object model, byte serialization, Standard-14 font metrics, and PDF encodings |
-| `pdf.read` | `pdf_read/` | `pdf.object` | Reads PDFs from bytes: pages, positioned text (`TextItem`), vector drawings (`Drawing`), ToUnicode/CMaps, Flate/LZW/ASCII filters, and damaged xref repair |
+| `pdf.read` | `pdf_read/` | `pdf.object`, `pdf_crypt` | Reads PDFs from bytes: pages, positioned text (`TextItem`), vector drawings (`Drawing`), Standard Security Handler decryption (RC4-40/128, AES-128/256-CBC, revisions 2–6), structured tables (`Table`), Markdown output, scan/OCR-gate inspection (`PageInspection`), ToUnicode/CMaps, Flate/LZW/ASCII filters, and damaged xref repair |
 | `pdf.write` | `pdf_write/` | `pdf.object` | Generates deterministic PDF 1.7 files with Standard-14 fonts, lines, rectangles, and multi-page wrapping tables |
-| `pdf_crypt` | `pdf_crypt/` | None (pure Blood) | PDF cipher primitives (RC4, AES-128/256-CBC, ISO 32000-2 Rev 6 hash) for reading/extending encrypted PDFs |
+| `pdf_crypt` | `pdf_crypt/` | None (pure Blood) | PDF cipher primitives (RC4, AES-128/256-CBC, ISO 32000-2 Rev 6 hash) |
 
 All four packages are **100% pure Blood** (`caps: []`, no FFI, no C libraries, no external dependencies).
 
@@ -37,7 +37,6 @@ deps: [
         name: "pdf.write"
         source: .Git { url: "https://github.com/RockITFuel/pdf-blood", tag: "v0.1.0", path: "pdf_write" }
     }
-    // Optional: PDF encryption cipher primitives (RC4, AES-CBC, Rev 6 hash)
     Dep {
         name: "pdf_crypt"
         source: .Git { url: "https://github.com/RockITFuel/pdf-blood", tag: "v0.1.0", path: "pdf_crypt" }
@@ -45,7 +44,7 @@ deps: [
 ]
 ```
 
-`pdf.read` and `pdf.write` pull `pdf.object` automatically as a workspace sibling — you only need to list `pdf.object` directly if your own code imports `pdf.object`.
+`pdf.read` pulls `pdf.object` and `pdf_crypt` automatically as workspace siblings, and `pdf.write` pulls `pdf.object` — you only need to list `pdf.object` or `pdf_crypt` directly if your own code imports them.
 
 ## Quick example
 
@@ -59,26 +58,39 @@ doc.line(page, (48.0, 748.0), (547.0, 748.0))
 let bytes: Vec<u8> = doc.save()
 ```
 
-### Read text and vector drawings from a PDF
+### Read text, drawings, tables, Markdown, and OCR inspection from a PDF
 
 ```blood
-let doc = pdf.read.open(move bytes)?
+// Opens unencrypted PDFs and owner-encrypted PDFs (empty user password) transparently:
+let mut doc = pdf.read.open(move bytes)?
+// Or unlock password-protected PDFs (Standard Security Handler R2-R6):
+// let mut doc = pdf.read.open_with_password(move bytes, b"secret")?
+
 let items = doc.text(0)?
 let drawing = doc.drawing(0)?
+let tables = doc.tables(0)?
+let md = doc.markdown()?
+let inspection = doc.inspect(0)? // PageKind: Text | Mixed | Scan | Empty
 ```
 
 ## Features
 
-- **Reader (`pdf.read`):** Cross-reference tables and object streams, incremental updates, damaged/misplaced xref scanning and repair, content-stream parsing, positioned `TextItem` extraction, vector `Drawing` paths/colours/layers, `ToUnicode` CMaps, embedded font metrics, and configurable decompression/operator `Limits` against hostile inputs.
+- **Reader (`pdf.read`):**
+  - Cross-reference tables and object streams, incremental updates, damaged/misplaced xref scanning and repair, content-stream parsing, `ToUnicode` CMaps, embedded font metrics, and configurable decompression/operator `Limits` against hostile inputs.
+  - **Decryption:** Transparent Standard Security Handler decryption (ISO 32000-1 §7.6.3 / ISO 32000-2 §7.6.4, revisions 2–6: RC4-40/128, AES-128-CBC, AES-256-CBC) with automatic empty-password unlock and explicit user/owner password support via `open_with_password`.
+  - **Text & drawings:** Positioned `TextItem` extraction and vector `Drawing` paths, strokes, fills, and layers.
+  - **Structured tables:** `Document.tables(page, options)` supporting ruled grids, open-border grids, horizontal-rule/zebra-band tables, and aligned text columns (`TableStrategy`: `Auto`, `Lines`, `LinesStrict`, `Text`) with `Table.cell(row, col)` and `Table.to_markdown()`.
+  - **Markdown rendering:** `Document.markdown_page(page)` and `Document.markdown()` combining headings, paragraphs, and extracted tables.
+  - **Scan / OCR-gate inspection:** `Document.inspect(page)` returning `PageInspection` (`PageKind`: `Text`, `Mixed`, `Scan`, `Empty`, `OcrReason`, `OcrArea`, and `LargeImage` heuristics including undecodable glyphs, poor text layers, vector drawn text, and large unread pictures).
 - **Writer (`pdf.write`):** Deterministic PDF 1.7 output, Standard-14 typefaces (`Helvetica`, `Courier`, `Times`), text width measurement and line wrapping, lines, filled/stroked rectangles, and multi-page `Table` layout.
 - **Objects (`pdf.object`):** All nine PDF object types (`Null`, `Bool`, `Number`, `Name`, `Text`, `Array`, `Dictionary`, `Ref`, `Stream`), ordered dictionaries, Standard-14 widths, and standard encodings.
-- **Ciphers (`pdf_crypt`):** Pure-Blood RC4, AES-128/256-CBC, and ISO 32000-2 Algorithm 2.B empty-password hash (for PDF compatibility only — do not use RC4 or table-based AES to protect new secrets).
+- **Ciphers (`pdf_crypt`):** Pure-Blood RC4, AES-128/256-CBC, and ISO 32000-2 Algorithm 2.B Revision 6 password hash (for PDF compatibility only — do not use RC4 or table-based AES to protect new secrets).
 
 ## Honest limitations
 
-- `pdf.read` does not rasterize pages to pixels/bitmaps (it extracts structured text, positions, and vector drawings).
-- `pdf.read` does not yet wire `pdf_crypt` into automatic encrypted-document decryption in `v0.1.0` (`pdf_crypt` provides the standalone cipher primitives).
-- `pdf.write` targets Standard-14 fonts (no custom TrueType font embedding or image embedding in `v0.1.0`).
+- `pdf.read` does not rasterize pages to pixels/bitmaps (it extracts structured text, positions, vector drawings, tables, Markdown, and OCR-gate inspection metadata).
+- Public-key PDF security handlers (PKCS#7 / certificate-based encryption) are not supported; `pdf.read` implements the Standard Security Handler (revisions 2–6).
+- `pdf.write` targets Standard-14 fonts (no custom TrueType font embedding or image embedding yet).
 - JPEG2000 / JBIG2 image decoders are not included.
 
 ## Tests
@@ -91,13 +103,14 @@ blood lint
 
 ## Credits & Upstream Attribution
 
-`pdf-blood` is an independent pure-Blood implementation inspired by and differentially tested against the following open-source projects and standards:
+`pdf-blood` is an independent pure-Blood implementation inspired by, adapting algorithms from, and differentially tested against the following open-source projects and standards:
 
 - **[Mozilla PDF.js](https://github.com/mozilla/pdf.js)** — primary inspiration, PDF reading behaviour, differential testing reference, and generated glyph/width/encoding/Unicode tables (Apache-2.0).
-- **Adobe PDF 1.7 (ISO 32000-1) & PDF 2.0 (ISO 32000-2)** — PDF object, Standard-14 font/encoding, content stream, and cipher specifications.
+- **[pdfblood](https://github.com/ohernandezdev/pdfblood)** (Omar Hernández, Copyright (c) 2026 Omar Hernandez) — MIT-licensed decryption architecture, ruled/open-border/word-aligned table extraction algorithms, Markdown structure conventions, and scan/OCR-gate page inspection heuristics adapted for `pdf_read`.
+- **Adobe PDF 1.7 (ISO 32000-1) & PDF 2.0 (ISO 32000-2)**, **Adobe Glyph List (AGL)**, **Adobe CMap resources**, and **Adobe Core 14 / Standard-14** font metrics & encodings — PDF object, glyph, CMap, encoding, content stream, and cipher specifications.
 - **[Blood](https://github.com/anomalyco/blood)** — compiler, language runtime, and standard library.
 
-See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full notices.
+See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full third-party license notices (including the complete MIT license text for `ohernandezdev/pdfblood`).
 
 ## License
 

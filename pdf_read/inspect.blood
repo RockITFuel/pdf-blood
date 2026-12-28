@@ -1,0 +1,759 @@
+/// Scan and OCR-gate page inspection: classifies pages as text, mixed, scan, or empty,
+/// and pinpoints areas needing OCR (undecodable fonts, poor OCR text layers, vector drawn text,
+/// unread large images, and annotation text). Pure Blood, zero FFI.
+/// Heuristics and thresholds ported from ohernandezdev/pdfblood (MIT, Omar Hernandez).
+namespace pdf.read
+
+@derive(Copy, Eq, Show)
+pub enum PageKind { Text, Mixed, Scan, Empty }
+
+@derive(Copy, Eq, Show)
+pub enum OcrReason { Undecodable, PoorLayer, DrawnText, UnreadPicture, AnnotationText }
+
+@derive(Copy, Eq, Show)
+pub enum ImageKind { Bilevel, Gray, Colour, Unknown }
+
+@derive(Copy, Eq, Show)
+pub struct OcrArea {
+    pub reason: OcrReason
+    pub box: Box
+}
+
+@derive(Copy, Eq, Show)
+pub struct LargeImage {
+    pub box: Box
+    pub coverage: f64
+    pub characters: u64
+    pub kind: ImageKind
+}
+
+pub struct PageInspection {
+    pub kind: PageKind
+    pub needs_ocr: bool
+    pub ocr_areas: Vec<OcrArea>
+    pub readable: u64
+    pub unreadable: u64
+    pub layer_chars: u64
+    pub layer_poor: bool
+    pub images: u64
+    pub image_coverage: f64
+    pub large_images: Vec<LargeImage>
+}
+
+priv const LISTED_SHARE: f64 = 0.05
+priv const PICTURE_SHARE: f64 = 0.20
+priv const POINTS_PER_CHARACTER: f64 = 1000.0
+priv const PAGE_SHARE: f64 = 0.70
+priv const FULL_LAYER: u64 = 50
+priv const FEW_UNREADABLE: u64 = 20
+priv const FEW_KINDS: u64 = 5
+priv const FEW_SIGNS: u64 = 10
+priv const FEW_NOTE_LETTERS: u64 = 20
+priv const MAX_LISTED: u64 = 64
+priv const MAX_CHECKED_FONTS: u64 = 256
+priv const DRAWN_LETTERS: u64 = 80
+priv const DRAWN_ON_BARE_PAGE: u64 = 30
+priv const BARE_PAGE: u64 = 50
+
+@derive(Copy)
+priv struct PaintedImage {
+    box: Box
+    kind: ImageKind
+    sheer: bool
+    after_shows: u64
+}
+
+priv struct MediaScan {
+    images: Vec<PaintedImage>
+    invisible_shows: Vec<bool>
+    show_count: u64
+}
+
+/// Inspects `page` (0-indexed) to decide whether reading it needs OCR, why, and where.
+pub fn Document.inspect(mut d: Document, page: u64) -> PageInspection fails { Error } {
+    if page >= d.pages.len() { fail .NoSuchPage }
+    let frame = PageFrame.of(d.pages[page])
+    let page_box = frame.box()
+    let items = d.text(page)?
+    let media = d.scan_page_media(page, frame)
+    let drawing = d.drawing(page)?
+
+    let centres: Vec<(f64, f64)> = []
+    let wording = check_wording(frame, items, media, mut centres)
+
+    let grid_cells: Vec<bool> = Vec.filled(4096, false)
+    let coverage = image_grid_coverage(media.images, page_box, mut grid_cells)
+
+    let areas: Vec<OcrArea> = []
+    if wording.undecoded is .Some(ubox) { add_ocr_area(mut areas, .Undecodable, ubox) }
+    d.check_annotation_text(page, frame, mut areas)
+
+    let drawn_box = detect_drawn_text(frame, drawing, items, wording.readable)
+    let has_drawn = drawn_box.is_some()
+    if drawn_box is .Some(dbox) { add_ocr_area(mut areas, .DrawnText, dbox) }
+
+    let has_good_layer = wording.layer >= FULL_LAYER && !wording.layer_poor
+    let large: Vec<LargeImage> = []
+    check_unread_pictures(media.images, page_box, centres, !has_good_layer, mut large, mut areas)
+
+    if wording.layer_poor {
+        let added_img = false
+        for img in large {
+            if img.characters > 0 { add_ocr_area(mut areas, .PoorLayer, img.box); added_img = true }
+        }
+        if !added_img {
+            if wording.layer_box is .Some(lbox) { add_ocr_area(mut areas, .PoorLayer, lbox) }
+        }
+    }
+
+    let has_words = wording.readable >= 10 || (wording.readable > 0 && coverage < 0.5)
+    let kind: PageKind = if has_words {
+        if coverage >= 0.5 { .Mixed } else { .Text }
+    } else if coverage >= LISTED_SHARE || has_drawn {
+        .Scan
+    } else if wording.unreadable > 0 {
+        .Text
+    } else {
+        .Empty
+    }
+
+    PageInspection {
+        kind,
+        needs_ocr: !areas.is_empty(),
+        ocr_areas: areas,
+        readable: wording.readable,
+        unreadable: wording.unreadable,
+        layer_chars: wording.layer,
+        layer_poor: wording.layer_poor,
+        images: media.images.len(),
+        image_coverage: coverage,
+        large_images: large,
+    }
+}
+
+priv fn add_ocr_area(mut areas: Vec<OcrArea>, reason: OcrReason, box: Box) {
+    for a in areas {
+        if a.reason == reason && a.box == box { return }
+    }
+    if areas.len() < MAX_LISTED { areas.push(OcrArea { reason, box }) }
+}
+
+// ---- Content-stream scan for painted images and invisible text layers (Tr == 3) ----
+
+@derive(Copy)
+priv struct MediaState { ctm: [f64; 6], render_mode: i64, translucent: bool }
+
+priv fn Document.scan_page_media(mut d: Document, page: u64, frame: PageFrame) -> MediaScan {
+    let scan = MediaScan { images: [], invisible_shows: [], show_count: 0 }
+    let content = d.page_content(page)
+    let scope = d.page_scope(page)
+    d.operators = 0
+    d.walk_media(content, scope, frame, MediaState { ctm: IDENTITY, render_mode: 0, translucent: false }, mut scan, 0)
+    scan
+}
+
+priv fn Document.walk_media(mut d: Document, data: [u8], scope: u32, frame: PageFrame, start: MediaState, mut scan: MediaScan, depth: u64) {
+    if depth >= MAX_FORMS { return }
+    let c = Content.new()
+    let st = start
+    let saved: Vec<MediaState> = []
+    loop {
+        let op = c.next(data, d.resources.words) catch { BadSyntax {} => break }
+        if !d.count_operator() { break }
+        match op {
+            .End => break,
+            .Save => saved.push(st),
+            .Restore => st = saved.pop() ?? st,
+            .Transform => if c.all_numbers() { st.ctm = times(st.ctm, c.six()) },
+            .RenderMode => if c.is_number(0) { st.render_mode = c.args[0].value.to_i64() },
+            .GraphicsState => if c.name(data, 0) is .Some(name) {
+                let raw = d.named(scope, "ExtGState", name)
+                if d.resolve(raw) is .Dictionary(gs) {
+                    if d.number(gs, "ca") is .Some(op_val) { if op_val < 0.99 { st.translucent = true } }
+                }
+            },
+            .ShowText | .ShowSpacedText | .NextLineShowText | .SpacedNextLineShowText => {
+                scan.invisible_shows.push(st.render_mode == 3)
+                scan.show_count += 1
+            },
+            .InlineImage => {
+                let b = unit_image_box(frame, st.ctm)
+                let kind = d.classify_image_dict(c.image.dict)
+                let sheer = st.translucent || c.image.dict.has("Mask") || c.image.dict.has("SMask")
+                if scan.images.len() < 10_000 { scan.images.push(PaintedImage { box: b, kind, sheer, after_shows: scan.show_count }) }
+            },
+            .XObject => if c.name(data, 0) is .Some(name) {
+                let raw = d.named(scope, "XObject", name)
+                if raw is .Ref { number, .. } {
+                    if d.stream(number) is .Some(span) {
+                        let sub = d.name(span.dict, "Subtype") ?? ""
+                        if sub == "Image" {
+                            let b = unit_image_box(frame, st.ctm)
+                            let kind = d.classify_image_dict(span.dict)
+                            let sheer = st.translucent || span.dict.has("Mask") || span.dict.has("SMask")
+                            if scan.images.len() < 10_000 { scan.images.push(PaintedImage { box: b, kind, sheer, after_shows: scan.show_count }) }
+                        } else if sub == "Form" {
+                            let form = d.form(number, span)
+                            let i = form.to_u64()
+                            if !d.resources.forms[i].open {
+                                let inner = st
+                                if d.resources.forms[i].matrix is .Some(m) { inner.ctm = times(st.ctm, m) }
+                                d.resources.forms[i].open = true
+                                let bytes = std.mem.take(mut d.resources.forms[i].data)
+                                d.walk_media(bytes, d.resources.forms[i].scope ?? scope, frame, inner, mut scan, depth + 1)
+                                d.resources.forms[i].data = move bytes
+                                d.resources.forms[i].open = false
+                            }
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn unit_image_box(frame: PageFrame, ctm: [f64; 6]) -> Box {
+    frame.quad_box(
+        apply_matrix(ctm, 0.0, 0.0),
+        apply_matrix(ctm, 1.0, 0.0),
+        apply_matrix(ctm, 1.0, 1.0),
+        apply_matrix(ctm, 0.0, 1.0),
+    )
+}
+
+priv fn Document.classify_image_dict(mut d: Document, dict: pdf.object.Dict) -> ImageKind {
+    if d.first_of(dict, "IM", "ImageMask") == pdf.object.Object.Bool(true) { return .Bilevel }
+    if d.first_of(dict, "BPC", "BitsPerComponent").as_whole() == Option<i64>.Some(1) { return .Bilevel }
+    match d.first_of(dict, "CS", "ColorSpace") {
+        .Name(cs) => {
+            if cs == "DeviceGray" || cs == "G" || cs == "CalGray" { .Gray }
+            else if cs == "DeviceRGB" || cs == "RGB" || cs == "DeviceCMYK" || cs == "CMYK" || cs == "CalRGB" || cs == "Lab" { .Colour }
+            else { .Unknown }
+        },
+        .Array(items) => {
+            if items.is_empty() { return .Unknown }
+            match d.resolve(items[0]) {
+                .Name(cs) => {
+                    if cs == "CalGray" || cs == "DeviceGray" { .Gray }
+                    else if cs == "Indexed" || cs == "I" || cs == "ICCBased" || cs == "DeviceRGB" || cs == "DeviceCMYK" || cs == "CalRGB" || cs == "Lab" || cs == "Separation" || cs == "DeviceN" { .Colour }
+                    else { .Unknown }
+                },
+                _ => .Unknown,
+            }
+        },
+        _ => .Unknown,
+    }
+}
+
+// ---- Wording analysis: undecodable fonts & poor OCR layers (ported from wording.blood) ----
+
+priv const SIGN_LETTER: u8 = 0
+priv const SIGN_UPPER: u8 = 1
+priv const SIGN_DIGIT: u8 = 2
+priv const SIGN_MARK: u8 = 3
+priv const SIGN_SYMBOL: u8 = 4
+priv const SIGN_HAN: u8 = 5
+priv const SIGN_JOIN: u8 = 6
+priv const SIGN_OTHER: u8 = 7
+
+priv struct FontCheck {
+    id: u32
+    letters: u64
+    unreadable: u64
+    kinds: Vec<u64>
+    words: u64
+    broken: u64
+    box: Option<Box>
+}
+
+@derive(Copy)
+priv struct LayerCount { signs: u64, odd: u64, short: u64, han: u64, runs: u64, pieces: u64 }
+
+priv struct WordingResult {
+    readable: u64
+    unreadable: u64
+    undecoded: Option<Box>
+    layer: u64
+    layer_poor: bool
+    layer_box: Option<Box>
+}
+
+priv fn is_readable_scalar(c: u32) -> bool {
+    if c < 32 { return false }
+    if c == 0xfffd { return false }
+    if c >= 0xe000 && c <= 0xf8ff { return false }
+    true
+}
+
+priv fn scalar_class(c: u32) -> u8 {
+    if c < 0x80 {
+        if c >= 'a' && c <= 'z' { return SIGN_LETTER }
+        if c >= 'A' && c <= 'Z' { return SIGN_UPPER }
+        if c >= '0' && c <= '9' { return SIGN_DIGIT }
+        if c == '-' || c == 39 || c == '.' || c == '/' || c == '@' || c == '_' || c == ':' || c == '&' || c == '=' { return SIGN_JOIN }
+        return SIGN_MARK
+    }
+    if c < 0xc0 {
+        return if c == 0xaa || c == 0xba || c == 0xb5 { SIGN_OTHER }
+        else if c == 0xab || c == 0xbb || c == 0xb7 || c == 0xb0 { SIGN_MARK }
+        else { SIGN_SYMBOL }
+    }
+    if c == 0xd7 || c == 0xf7 { return SIGN_SYMBOL }
+    if c >= 0x2010 && c <= 0x2027 { return if c <= 0x2015 || c == 0x2019 { SIGN_JOIN } else { SIGN_MARK } }
+    if c >= 0x2030 && c < 0x2c00 { return SIGN_SYMBOL }
+    if (c >= 0x3400 && c < 0xa000) || (c >= 0x3040 && c < 0x3100) || (c >= 0x20000 && c < 0x32000) { return SIGN_HAN }
+    if (c >= 0x3000 && c < 0x3040) || (c >= 0xff00 && c < 0xff66) { return SIGN_MARK }
+    SIGN_OTHER
+}
+
+priv fn is_letter_class(cls: u8) -> bool { cls == SIGN_LETTER || cls == SIGN_UPPER || cls == SIGN_OTHER }
+
+priv fn close_word_check(mut classes: Vec<u8>, font_idx: u64, in_layer_count: u64, mut fonts: Vec<FontCheck>, mut count: LayerCount) {
+    if classes.is_empty() { return }
+    let from: u64 = 0
+    let to = classes.len()
+    while from < to && (classes[from] == SIGN_MARK || classes[from] == SIGN_JOIN) { from += 1 }
+    while to > from && (classes[to - 1] == SIGN_MARK || classes[to - 1] == SIGN_JOIN) { to -= 1 }
+    let letters: u64 = 0
+    let digits: u64 = 0
+    let han: u64 = 0
+    let symbols: u64 = 0
+    let marks: u64 = 0
+    let rises: u64 = 0
+    let inside = false
+    let pierced = false
+    for i in from..to {
+        let c = classes[i]
+        if is_letter_class(c) {
+            letters += 1
+            if c == SIGN_UPPER && i > from && classes[i - 1] == SIGN_LETTER { rises += 1 }
+        } else if c == SIGN_DIGIT {
+            digits += 1
+        } else if c == SIGN_HAN {
+            han += 1
+        } else if c == SIGN_SYMBOL {
+            symbols += 1
+            if i > from && i + 1 < to && is_letter_class(classes[i - 1]) && is_letter_class(classes[i + 1]) { inside = true }
+        } else {
+            marks += 1
+            if c == SIGN_MARK && i > from && i + 1 < to && is_letter_class(classes[i - 1]) && is_letter_class(classes[i + 1]) { pierced = true }
+        }
+    }
+    let n = to - from
+    if letters >= 2 && font_idx < fonts.len() {
+        fonts[font_idx].words += 1
+        if inside { fonts[font_idx].broken += 1 }
+    }
+    if in_layer_count * 2 > classes.len() {
+        if han > 0 {
+            count.runs += 1
+            count.han += han
+            if letters + symbols > 0 { count.pieces += 1 }
+        } else if letters > 0 || digits == 0 {
+            count.pieces += 1
+        }
+        let whole = if n > 0 { n } else { classes.len() }
+        if han == 0 && !(digits > 0 && letters + symbols == 0) {
+            count.signs += whole
+            let odd = letters <= 1 || symbols * 4 > n || rises >= 1 || pierced || marks * 3 > n || (digits > 0 && letters > 0 && n <= 4)
+            if odd { count.odd += whole }
+            if letters <= 2 { count.short += whole }
+        }
+    }
+    classes.clear()
+}
+
+priv fn check_wording(frame: PageFrame, items: [TextItem], media: MediaScan, mut centres: Vec<(f64, f64)>) -> WordingResult {
+    let out = WordingResult { readable: 0, unreadable: 0, undecoded: .None, layer: 0, layer_poor: false, layer_box: .None }
+    let fonts: Vec<FontCheck> = []
+    let count = LayerCount { signs: 0, odd: 0, short: 0, han: 0, runs: 0, pieces: 0 }
+    let has_images = !media.images.is_empty()
+    let any_invisible = for inv in media.invisible_shows { if inv { break true } } else { false }
+    let all_invisible = !media.invisible_shows.is_empty() && (for inv in media.invisible_shows { if !inv { break false } } else { true })
+    let opaque_after: u64 = 0
+    for img in media.images { if !img.sheer && img.after_shows > opaque_after { opaque_after = img.after_shows } }
+
+    for item_idx in 0..items.len() {
+        let item = items[item_idx]
+        if item.text.is_empty() { continue }
+        let (ibox, _) = text_item_box(frame, item)
+        let cx = (ibox.x0 + ibox.x1) * 0.5
+        let cy = (ibox.y0 + ibox.y1) * 0.5
+        let over_image = for img in media.images {
+            if Box.contains_point(img.box, cx, cy) { break true }
+        } else { false }
+        let approx_show = if !items.is_empty() { item_idx * media.show_count / items.len() } else { 0 }
+        let item_is_layer = all_invisible
+            || (any_invisible && over_image)
+            || (over_image && approx_show < opaque_after)
+
+        // Find or add font entry.
+        let fi: u64 = 0
+        while fi < fonts.len() && fonts[fi].id != item.font { fi += 1 }
+        if fi == fonts.len() {
+            if fi < MAX_CHECKED_FONTS {
+                fonts.push(FontCheck { id: item.font, letters: 0, unreadable: 0, kinds: [], words: 0, broken: 0, box: .None })
+            } else {
+                fi -= 1
+            }
+        }
+
+        let word_classes: Vec<u8> = []
+        let word_layer: u64 = 0
+        let total_chars = item.text.len()
+        let ci: u64 = 0
+        for ch in item.text.chars() {
+            let scalar: u32 = ch
+            ci += 1
+            if scalar == ' ' || scalar == '\t' || scalar == '\n' || scalar == '\r' || scalar == 0xa0 {
+                close_word_check(mut word_classes, fi, word_layer, mut fonts, mut count)
+                word_layer = 0
+                continue
+            }
+            fonts[fi].letters += 1
+            if !is_readable_scalar(scalar) {
+                out.unreadable += 1
+                fonts[fi].unreadable += 1
+                let mark = (14695981039346656037u64 ^ scalar.to_u64()).wrapping_mul(1099511628211)
+                if fonts[fi].kinds.len() < FEW_KINDS && !fonts[fi].kinds.contains(mark) { fonts[fi].kinds.push(mark) }
+                fonts[fi].box = .Some(if fonts[fi].box is .Some(b) { Box.union(b, ibox) } else { ibox })
+                close_word_check(mut word_classes, fi, word_layer, mut fonts, mut count)
+                word_layer = 0
+                continue
+            }
+            out.readable += 1
+            if has_images {
+                let frac = (ci.to_f64() - 0.5) / std.f64.max(total_chars.to_f64(), 1.0)
+                centres.push((ibox.x0 + ibox.width() * frac, cy))
+            }
+            word_classes.push(scalar_class(scalar))
+            if item_is_layer {
+                word_layer += 1
+                out.layer += 1
+                out.layer_box = .Some(if out.layer_box is .Some(b) { Box.union(b, ibox) } else { ibox })
+            }
+            if word_classes.len() >= 200 {
+                close_word_check(mut word_classes, fi, word_layer, mut fonts, mut count)
+                word_layer = 0
+            }
+        }
+        close_word_check(mut word_classes, fi, word_layer, mut fonts, mut count)
+    }
+
+    let whole = frame.box()
+    let total_letters: u64 = 0
+    let total_unreadable: u64 = 0
+    let total_kinds: u64 = 0
+    for f in fonts {
+        total_letters += f.letters
+        total_unreadable += f.unreadable
+        total_kinds += f.kinds.len()
+    }
+    if total_unreadable * 2 > total_letters && total_unreadable >= FEW_SIGNS && total_kinds >= FEW_KINDS {
+        for f in fonts {
+            if f.box is .Some(b) {
+                out.undecoded = .Some(if out.undecoded is .Some(a) { Box.union(a, b) } else { b })
+            }
+        }
+    }
+    for f in fonts {
+        let lost = f.unreadable >= FEW_UNREADABLE && f.kinds.len() >= FEW_KINDS && f.unreadable * 10 >= f.letters
+        let scrambled = f.broken >= 10 && f.broken * 5 >= f.words
+        if lost || scrambled {
+            let b = if f.box is .Some(fb) { if scrambled { whole } else { fb } } else { whole }
+            out.undecoded = .Some(if out.undecoded is .Some(a) { Box.union(a, b) } else { b })
+        }
+    }
+    let scraps = count.signs >= FEW_SIGNS && count.signs > count.han && (count.odd * 10 >= count.signs * 3 || count.short * 3 >= count.signs)
+    let strewn = count.han >= FEW_SIGNS && count.han < count.runs * 2 && count.pieces * 20 >= count.runs
+    out.layer_poor = out.layer >= FEW_SIGNS && (scraps || strewn)
+    out
+}
+
+// ---- 64x64 image coverage grid and unread picture detection ----
+
+priv fn image_grid_coverage(images: [PaintedImage], page_box: Box, mut cells: Vec<bool>) -> f64 {
+    let w = page_box.width()
+    let h = page_box.height()
+    if images.is_empty() || w <= 0.0 || h <= 0.0 { return 0.0 }
+    let sx = w / 64.0
+    let sy = h / 64.0
+    let work: u64 = 0
+    for img in images {
+        let b = img.box
+        let fx = std.f64.clamp(((b.x0 - page_box.x0) / sx - 0.5).ceil(), 0.0, 64.0).to_u64()
+        let tx = std.f64.clamp(((b.x1 - page_box.x0) / sx - 0.5).floor() + 1.0, 0.0, 64.0).to_u64()
+        let fy = std.f64.clamp(((b.y0 - page_box.y0) / sy - 0.5).ceil(), 0.0, 64.0).to_u64()
+        let ty = std.f64.clamp(((b.y1 - page_box.y0) / sy - 0.5).floor() + 1.0, 0.0, 64.0).to_u64()
+        for y in fy..ty {
+            for x in fx..tx {
+                cells[y * 64 + x] = true
+                work += 1
+            }
+        }
+        if work > 20_000_000 { break }
+    }
+    let covered: u64 = 0
+    for c in cells { if c { covered += 1 } }
+    covered.to_f64() / 4096.0
+}
+
+priv fn like_a_page(kind: ImageKind, share: f64) -> bool { kind != .Colour || share >= PAGE_SHARE }
+
+priv fn check_unread_pictures(
+    images: [PaintedImage],
+    page_box: Box,
+    centres: [(f64, f64)],
+    judge: bool,
+    mut listed: Vec<LargeImage>,
+    mut areas: Vec<OcrArea>,
+) {
+    let page_area = page_box.area()
+    if images.is_empty() || page_area <= 0.0 { return }
+    let before = areas.len()
+    let strips: Vec<PaintedImage> = []
+    let strip_box: Option<Box> = .None
+    for img in images {
+        let .Some(seen) = Box.clip(img.box, page_box) else { continue }
+        let share = seen.area() / page_area
+        if judge && img.kind != .Colour && strips.len() < 10_000 {
+            strips.push(img)
+            strip_box = .Some(if strip_box is .Some(a) { Box.union(a, seen) } else { seen })
+        }
+        if share < LISTED_SHARE || listed.len() >= MAX_LISTED { continue }
+        let inside: u64 = 0
+        for pt in centres {
+            if pt.0 >= seen.x0 && pt.0 < seen.x1 && pt.1 >= seen.y0 && pt.1 < seen.y1 { inside += 1 }
+        }
+        listed.push(LargeImage { box: seen, coverage: share, characters: inside, kind: img.kind })
+        if judge && share >= PICTURE_SHARE && like_a_page(img.kind, share) && inside.to_f64() * POINTS_PER_CHARACTER < share * page_area {
+            add_ocr_area(mut areas, .UnreadPicture, seen)
+        }
+    }
+    // Scan split into strips or tiles: non-colour images counted together.
+    if judge && areas.len() == before && strips.len() > 1 {
+        let cells: Vec<bool> = Vec.filled(4096, false)
+        let share = image_grid_coverage(strips, page_box, mut cells)
+        if share >= PICTURE_SHARE {
+            let inside: u64 = 0
+            for pt in centres {
+                let x = std.f64.clamp((pt.0 - page_box.x0) / page_box.width() * 64.0, 0.0, 63.0).to_u64()
+                let y = std.f64.clamp((pt.1 - page_box.y0) / page_box.height() * 64.0, 0.0, 63.0).to_u64()
+                if cells[y * 64 + x] { inside += 1 }
+            }
+            if inside.to_f64() * POINTS_PER_CHARACTER < share * page_area {
+                if strip_box is .Some(a) { add_ocr_area(mut areas, .UnreadPicture, a) }
+            }
+        }
+    }
+}
+
+// ---- Vector drawn-text detection (letters rendered as Bezier curves) ----
+
+priv fn detect_drawn_text(frame: PageFrame, drawing: Drawing, items: [TextItem], readable: u64) -> Option<Box> {
+    let threshold = if readable < BARE_PAGE { DRAWN_ON_BARE_PAGE } else { DRAWN_LETTERS }
+    let marks: Vec<Box> = []
+    let ctm = IDENTITY
+    let saved_ctm: Vec<[f64; 6]> = []
+    let fill_col: u32 = 0
+    let stroke_col: u32 = 0
+    let saved_fill: Vec<u32> = []
+    let saved_stroke: Vec<u32> = []
+    let form_ctms: Vec<[f64; 6]> = []
+    let at = Cursor.new()
+    let page_box = frame.box()
+    while drawing.next(mut at) is .Some(step) {
+        if marks.len() >= 100_000 { break }
+        match step {
+            .Save => { saved_ctm.push(ctm); saved_fill.push(fill_col); saved_stroke.push(stroke_col) },
+            .Restore => {
+                ctm = saved_ctm.pop() ?? IDENTITY
+                fill_col = saved_fill.pop() ?? 0
+                stroke_col = saved_stroke.pop() ?? 0
+            },
+            .Transform(m) => ctm = times(ctm, m),
+            .FormBegin(maybe_m) => {
+                form_ctms.push(ctm)
+                if maybe_m is .Some(m) {
+                    ctm = times(ctm, [m[0].to_f64(), m[1].to_f64(), m[2].to_f64(), m[3].to_f64(), m[4].to_f64(), m[5].to_f64()])
+                }
+            },
+            .FormEnd => ctm = form_ctms.pop() ?? IDENTITY,
+            .FillColour(c) => fill_col = c,
+            .StrokeColour(c) => stroke_col = c,
+            .Path { paint, from, to, .. } => {
+                if paint == .Nothing { continue }
+                let visible = (is_filled(paint) && fill_col != 0xffffff) || (is_stroked(paint) && stroke_col != 0xffffff)
+                if !visible { continue }
+                let pts = drawing.points(from, to)
+                if curve_glyph_box(frame, ctm, pts, page_box) is .Some(gbox) { marks.push(gbox) }
+            },
+            _ => {},
+        }
+    }
+    if marks.len() < threshold { return .None }
+
+    // Exclude curve marks already covered by real text items.
+    let text_boxes: Vec<Box> = []
+    for item in items {
+        if !item.text.is_empty() { text_boxes.push(text_item_box(frame, item).0) }
+    }
+    let uncovered: Vec<Box> = []
+    for m in marks {
+        let cx = (m.x0 + m.x1) * 0.5
+        let cy = (m.y0 + m.y1) * 0.5
+        let covered = for tb in text_boxes {
+            if Box.contains_point(tb, cx, cy) { break true }
+        } else { false }
+        if !covered { uncovered.push(m) }
+    }
+    if uncovered.len() < threshold { return .None }
+
+    // Group uncovered letter-sized curves into horizontal rows of consistent height.
+    uncovered.sort_by { a, b =>
+        let ya = (a.y0 + a.y1) * 0.5
+        let yb = (b.y0 + b.y1) * 0.5
+        if (ya - yb).abs() > 2.0 { order_f64(ya, yb) } else { order_f64(a.x0, b.x0) }
+    }
+    let row_marks: u64 = 0
+    let area: Option<Box> = .None
+    let i: u64 = 0
+    while i < uncovered.len() {
+        let base_y = (uncovered[i].y0 + uncovered[i].y1) * 0.5
+        let base_h = uncovered[i].height()
+        let j = i + 1
+        while j < uncovered.len() {
+            let cy = (uncovered[j].y0 + uncovered[j].y1) * 0.5
+            if (cy - base_y).abs() > std.f64.max(base_h * 0.6, 3.0) { break }
+            j += 1
+        }
+        if j - i >= 4 {
+            let row = uncovered[i..j].to_vec()
+            row.sort_by { a, b => order_f64(a.x0, b.x0) }
+            // Count marks that form contiguous word-like runs of similar height.
+            let run: u64 = 1
+            let run_box = row[0]
+            for k in 1..row.len() {
+                let prev = row[k - 1]
+                let cur = row[k]
+                let h_max = std.f64.max(prev.height(), cur.height())
+                let h_min = std.f64.min(prev.height(), cur.height())
+                let gap = cur.x0 - prev.x1
+                if h_min > 0.0 && h_max / h_min <= 2.2 && gap >= -h_max && gap <= h_max * 2.5 {
+                    run += 1
+                    run_box = Box.union(run_box, cur)
+                } else {
+                    if run >= 4 {
+                        row_marks += run
+                        area = .Some(if area is .Some(a) { Box.union(a, run_box) } else { run_box })
+                    }
+                    run = 1
+                    run_box = cur
+                }
+            }
+            if run >= 4 {
+                row_marks += run
+                area = .Some(if area is .Some(a) { Box.union(a, run_box) } else { run_box })
+            }
+        }
+        i = j
+    }
+    if row_marks >= threshold { area } else { .None }
+}
+
+priv fn curve_glyph_box(frame: PageFrame, ctm: [f64; 6], pts: [f32], page_box: Box) -> Option<Box> {
+    let curves: u64 = 0
+    let min_x = 1.0e18
+    let min_y = 1.0e18
+    let max_x = -1.0e18
+    let max_y = -1.0e18
+    let i: u64 = 0
+    while i < pts.len() {
+        let code = pts[i]
+        i += 1
+        if (code == MOVE || code == LINE) && i + 1 < pts.len() {
+            let raw = apply_matrix(ctm, pts[i].to_f64(), pts[i + 1].to_f64())
+            let p = frame.point(raw.0, raw.1)
+            min_x = std.f64.min(min_x, p.0); max_x = std.f64.max(max_x, p.0)
+            min_y = std.f64.min(min_y, p.1); max_y = std.f64.max(max_y, p.1)
+            i += 2
+        } else if code == CURVE && i + 5 < pts.len() {
+            curves += 1
+            for k in 0u64..3 {
+                let raw = apply_matrix(ctm, pts[i + k * 2].to_f64(), pts[i + k * 2 + 1].to_f64())
+                let p = frame.point(raw.0, raw.1)
+                min_x = std.f64.min(min_x, p.0); max_x = std.f64.max(max_x, p.0)
+                min_y = std.f64.min(min_y, p.1); max_y = std.f64.max(max_y, p.1)
+            }
+            i += 6
+        } else if code == CLOSE {
+            // no coordinates
+        } else {
+            break
+        }
+    }
+    if curves < 2 || min_x > max_x { return .None }
+    let b = Box { x0: min_x, y0: min_y, x1: max_x, y1: max_y }
+    if b.x0 < page_box.x0 - 2.0 || b.y0 < page_box.y0 - 2.0 || b.x1 > page_box.x1 + 2.0 || b.y1 > page_box.y1 + 2.0 { return .None }
+    let w = b.width()
+    let h = b.height()
+    if h >= 3.0 && h <= 80.0 && w >= 1.5 && w <= h * 6.0 { .Some(b) } else { .None }
+}
+
+// ---- Annotation text detection ----
+
+priv fn letters_in_stream(data: [u8]) -> u64 {
+    let n: u64 = 0
+    let hex_digits: u64 = 0
+    let depth: u64 = 0
+    let in_hex = false
+    let i: u64 = 0
+    while i < data.len() {
+        let c = data[i]
+        if depth > 0 {
+            if c == 92 { n += 1; i += 2; continue }
+            if c == '(' { depth += 1 }
+            else if c == ')' { depth -= 1 }
+            else if c > 32 { n += 1 }
+        } else if c == '(' {
+            depth = 1
+        } else if c == '<' {
+            if i + 1 < data.len() && data[i + 1] == '<' { i += 2; continue }
+            in_hex = true
+        } else if c == '>' {
+            in_hex = false
+        } else if in_hex {
+            hex_digits += 1
+        }
+        i += 1
+    }
+    n + hex_digits / 4
+}
+
+priv fn Document.check_annotation_text(mut d: Document, page: u64, frame: PageFrame, mut areas: Vec<OcrArea>) {
+    let dict = d.pages[page].dict.clone()
+    let .Some(items) = d.array(dict, "Annots") else { return }
+    let found: Vec<Box> = []
+    let letters: u64 = 0
+    let count = std.num.min(items.len(), 2000)
+    for i in 0..count {
+        let .Dictionary(note) = d.resolve(items[i]) else { continue }
+        let flags = d.whole(note, "F") ?? 0
+        if flags < 0 || flags & 34 != 0 { continue }
+        if d.name(note, "Subtype") == Option<str>.Some("Popup") { continue }
+        let .Some(ap) = d.dict(note, "AP") else { continue }
+        let .Some(raw_n) = ap.get_view("N") else { continue }
+        let .Ref { number, .. } = raw_n else { continue }
+        let .Some(bytes) = d.stream_bytes(number) else { continue }
+        let n = letters_in_stream(bytes)
+        if n == 0 { continue }
+        letters += n
+        if d.numbers(note, "Rect", 4) is .Some(r) {
+            found.push(frame.quad_box((r[0], r[1]), (r[2], r[1]), (r[2], r[3]), (r[0], r[3])))
+        }
+    }
+    if letters >= FEW_NOTE_LETTERS {
+        for b in found { add_ocr_area(mut areas, .AnnotationText, b) }
+    }
+}

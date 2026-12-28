@@ -1,7 +1,10 @@
-/// Reads a PDF from bytes: its pages, the text on them and the paths drawn on them. Pure: no file, no network, no C.
+/// Reads a PDF from bytes: its pages, text, drawn paths, tables, Markdown, and OCR inspection. Pure: no file, no network, no C.
 Package {
     name: "pdf.read"
     version: "0.1.0"
     caps: []
-    deps: [Dep { name: "pdf.object" }]
+    deps: [
+        Dep { name: "pdf.object" }
+        Dep { name: "pdf_crypt" }
+    ]
 }

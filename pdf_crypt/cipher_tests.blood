@@ -40,3 +40,12 @@ test "RC4 gives its known streams" {
     assert rc4(b"Wiki", b"pedia") == b"\x10\x21\xbf\x04\x20"
     assert rc4([], b"x").is_empty()
 }
+
+test "revision 6 hash matches empty password wrapper and varies with password" {
+    let t = Tables.new()
+    let salt = b"12345678"
+    let empty = hash_empty_password(t, salt)
+    assert empty.len() == 32
+    assert empty == hash_password(t, [], salt, [])
+    assert hash_password(t, b"secret", salt, []) != empty
+}

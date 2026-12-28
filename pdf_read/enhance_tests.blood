@@ -1,0 +1,354 @@
+/// Tests for Standard Security Handler decryption, table extraction, Markdown rendering,
+/// and scan / OCR-gate inspection on synthetic PDF fixtures.
+namespace pdf.read
+
+priv fn hex_of(bytes: [u8]) -> str {
+    let digits = b"0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    for b in bytes {
+        out.push_byte(digits[(b >> 4).to_u64()])
+        out.push_byte(digits[(b & 15).to_u64()])
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn raw_file_of(objects: [Vec<u8>], trailer_extra: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.7\n")
+    let offsets: Vec<u64> = []
+    for i in 0..objects.len() {
+        offsets.push(out.len())
+        out.push_str("${i + 1} 0 obj\n")
+        out.push_bytes(objects[i])
+        out.push_str("\nendobj\n")
+    }
+    let table = out.len()
+    out.push_str("xref\n0 ${objects.len() + 1}\n0000000000 65535 f \n")
+    for offset in offsets {
+        let digits: str = ""
+        std.text.push_u64_pad_start(mut digits, offset, 10, std.text.Char('0'))
+        out.push_str("$digits 00000 n \n")
+    }
+    out.push_str("trailer\n<< /Size ${objects.len() + 1} /Root 1 0 R $trailer_extra >>\nstartxref\n$table\n%%EOF\n")
+    out.into_vec()
+}
+
+priv fn stream_object(dict_body: str, data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<< $dict_body /Length ${data.len()} >>\nstream\n")
+    out.push_bytes(data)
+    out.push_str("\nendstream")
+    out.into_vec()
+}
+
+/// Builds an encrypted V=4 R=4 PDF (either RC4-128 `/V2` or AES-128 `/AESV2`) with given user/owner passwords.
+priv fn build_v4_encrypted_pdf(content: str, user_pw: [u8], owner_pw: [u8], use_aes: bool, encrypt_metadata: bool) -> Vec<u8> {
+    let id0 = b"\x01\x23\x45\x67\x89\xab\xcd\xef\x10\x20\x30\x40\x50\x60\x70\x80"
+    let p_val: i64 = -1324
+    // Compute /O (Algorithm 3, R=4, 16-byte key).
+    let owner_digest = std.crypto.md5(pad_password(owner_pw))
+    for _ in 0..50 { owner_digest = std.crypto.md5(owner_digest[0..]) }
+    let o_bytes = pad_password(user_pw)
+    for i in 0u64..20 { o_bytes = pdf_crypt.rc4(xor_key(owner_digest[0..16], i.to_u8()), o_bytes) }
+
+    // Derive file key (Algorithm 2).
+    let key_input = pad_password(user_pw)
+    push_slice(mut key_input, o_bytes)
+    let pu = p_val.to_u64()
+    for i in 0u64..4 { key_input.push(((pu >> (8 * i)) & 255).to_u8()) }
+    push_slice(mut key_input, id0)
+    if !encrypt_metadata { for _ in 0..4 { key_input.push(255) } }
+    let digest = std.crypto.md5(key_input)
+    for _ in 0..50 { digest = std.crypto.md5(digest[0..16]) }
+    let file_key = digest[0..16].to_vec()
+
+    // Compute /U (Algorithm 5).
+    let u_in: Vec<u8> = []
+    push_slice(mut u_in, PASSWORD_PADDING[0..])
+    push_slice(mut u_in, id0)
+    let u_bytes = std.crypto.md5(u_in).to_vec()
+    for i in 0u64..20 { u_bytes = pdf_crypt.rc4(xor_key(file_key, i.to_u8()), u_bytes) }
+    for _ in 0..16 { u_bytes.push(0) }
+
+    // Encrypt content stream (object 4, generation 0).
+    let obj_key_in = file_key.clone()
+    obj_key_in.push(4); obj_key_in.push(0); obj_key_in.push(0); obj_key_in.push(0); obj_key_in.push(0)
+    if use_aes { push_slice(mut obj_key_in, b"sAlT") }
+    let obj_key = std.crypto.md5(obj_key_in)
+    let plain = std.bytes.of_str(content)
+    let cipher_bytes = if use_aes {
+        let t = pdf_crypt.Tables.new()
+        let iv = b"\xaa\xbb\xcc\xdd\xee\xff\x00\x11\x22\x33\x44\x55\x66\x77\x88\x99"
+        pdf_crypt.seal_aes(t, obj_key[0..16], iv, plain)
+    } else {
+        pdf_crypt.rc4(obj_key[0..16], plain)
+    }
+
+    let cfm = if use_aes { "AESV2" } else { "V2" }
+    let em = if encrypt_metadata { "true" } else { "false" }
+    let enc_dict = "<< /Filter /Standard /V 4 /R 4 /Length 128 /P -1324 /EncryptMetadata $em /CF << /StdCF << /CFM /$cfm /Length 16 >> >> /StmF /StdCF /StrF /StdCF /O <${hex_of(o_bytes)}> /U <${hex_of(u_bytes)}> >>"
+    raw_file_of([
+        std.bytes.of_str("<< /Type /Catalog /Pages 2 0 R >>"),
+        std.bytes.of_str("<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 600 800] >>"),
+        std.bytes.of_str("<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>"),
+        stream_object("", cipher_bytes),
+        std.bytes.of_str("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),
+        std.bytes.of_str(enc_dict),
+    ], "/Encrypt 6 0 R /ID [<${hex_of(id0)}> <${hex_of(id0)}>]")
+}
+
+/// Builds an encrypted V=5 R=6 AES-256 PDF with empty user password.
+priv fn build_v5_r6_encrypted_pdf(content: str) -> Vec<u8> {
+    let t = pdf_crypt.Tables.new()
+    let file_key = b"\x11\x22\x33\x44\x55\x66\x77\x88\x99\xaa\xbb\xcc\xdd\xee\xff\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10"
+    let u_val_salt = b"12345678"
+    let u_key_salt = b"87654321"
+    let u_hash = pdf_crypt.hash_password(t, [], u_val_salt, [])
+    let u_bytes = u_hash.clone()
+    push_slice(mut u_bytes, u_val_salt)
+    push_slice(mut u_bytes, u_key_salt)
+    let k_ue = pdf_crypt.hash_password(t, [], u_key_salt, [])
+    let zero: [u8; 16] = [0; 16]
+    let ue_bytes = pdf_crypt.seal_blocks(t, k_ue, zero[0..], file_key)
+    let o_bytes: Vec<u8> = Vec.filled(48, 0x42)
+    let oe_bytes: Vec<u8> = Vec.filled(32, 0x24)
+    let iv = b"\x0f\x1e\x2d\x3c\x4b\x5a\x69\x78\x87\x96\xa5\xb4\xc3\xd2\xe1\xf0"
+    let cipher_bytes = pdf_crypt.seal_aes(t, file_key, iv, std.bytes.of_str(content))
+    let enc_dict = "<< /Filter /Standard /V 5 /R 6 /Length 256 /P -4 /CF << /StdCF << /CFM /AESV3 /Length 32 >> >> /StmF /StdCF /StrF /StdCF /O <${hex_of(o_bytes)}> /U <${hex_of(u_bytes)}> /OE <${hex_of(oe_bytes)}> /UE <${hex_of(ue_bytes)}> >>"
+    raw_file_of([
+        std.bytes.of_str("<< /Type /Catalog /Pages 2 0 R >>"),
+        std.bytes.of_str("<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 600 800] >>"),
+        std.bytes.of_str("<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>"),
+        stream_object("", cipher_bytes),
+        std.bytes.of_str("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),
+        std.bytes.of_str(enc_dict),
+    ], "/Encrypt 6 0 R")
+}
+
+priv fn plain_page(content: str, extra_resources: str = "", extra_objs: [str] = [], page_extra: str = "") -> Vec<u8> {
+    let objs: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 600 800] >>",
+        "<< /Type /Page /Parent 2 0 R /Contents 4 0 R $page_extra /Resources << /Font << /F1 5 0 R /F2 6 0 R /F3 7 0 R >> $extra_resources >> >>",
+        "<< /Length ${content.len()} >>\nstream\n$content\nendstream",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>",
+    ]
+    for e in extra_objs { objs.push(e.clone()) }
+    file_of(objs)
+}
+
+test "owner-encrypted RC4-128 and AES-128 PDFs open automatically with empty user password" {
+    let content = "BT /F1 12 Tf 50 700 Td (Unlocked datasheet text) Tj ET"
+    // V=4 R=4 RC4-128 with EncryptMetadata false (matches real restricted datasheets).
+    let rc4_pdf = build_v4_encrypted_pdf(content, [], b"owner-lock", false, false)
+    let d1 = open(rc4_pdf)?
+    assert d1.is_encrypted()
+    assert d1.pages.len() == 1
+    assert d1.text(0)?[0].text == "Unlocked datasheet text"
+
+    // V=4 R=4 AES-128 with EncryptMetadata true.
+    let aes_pdf = build_v4_encrypted_pdf(content, [], b"owner-lock", true, true)
+    let d2 = open(aes_pdf)?
+    assert d2.is_encrypted()
+    assert d2.text(0)?[0].text == "Unlocked datasheet text"
+}
+
+test "V=5 R=6 AES-256 owner-encrypted PDF opens automatically" {
+    let content = "BT /F1 12 Tf 50 700 Td (PDF 2.0 AES-256 unlocked) Tj ET"
+    let pdf = build_v5_r6_encrypted_pdf(content)
+    let d = open(pdf)?
+    assert d.is_encrypted()
+    assert d.text(0)?[0].text == "PDF 2.0 AES-256 unlocked"
+}
+
+test "user-password-protected PDF refuses open() and succeeds with open_with_password()" {
+    let content = "BT /F1 12 Tf 50 700 Td (Protected payload) Tj ET"
+    let pdf = build_v4_encrypted_pdf(content, b"open-sesame", b"owner-key", true, true)
+    assert (try open(pdf.clone())).err() == Option<Error>.Some(.Encrypted)
+    assert (try open_with_password(pdf.clone(), b"wrong")).err() == Option<Error>.Some(.Encrypted)
+    let d = open_with_password(pdf, b"open-sesame")?
+    assert d.is_encrypted()
+    assert d.text(0)?[0].text == "Protected payload"
+}
+
+test "ruled table extraction and Markdown table formatting" {
+    // 2x2 ruled table: x in [50, 200, 350], PDF y in [600, 640, 680] (display y in [120, 160, 200]).
+    let content = "q 0 0 0 RG 1 w 50 680 m 350 680 l S 50 640 m 350 640 l S 50 600 m 350 600 l S 50 600 m 50 680 l S 200 600 m 200 680 l S 350 600 m 350 680 l S Q BT /F2 10 Tf 1 0 0 1 60 655 Tm (Metric) Tj 1 0 0 1 210 655 Tm (Value) Tj /F1 10 Tf 1 0 0 1 60 615 Tm (Power) Tj 1 0 0 1 210 615 Tm (550 W) Tj ET"
+    let d = open(plain_page(content))?
+    let found = d.tables(0)?
+    assert found.len() == 1
+    let t = found[0]
+    assert t.rows == 2
+    assert t.cols == 2
+    assert t.cell(0, 0) == Option<str>.Some("Metric")
+    assert t.cell(0, 1) == Option<str>.Some("Value")
+    assert t.cell(1, 0) == Option<str>.Some("Power")
+    assert t.cell(1, 1) == Option<str>.Some("550 W")
+    let md = t.to_markdown()
+    assert md == "| Metric | Value |\n| --- | --- |\n| Power | 550 W |"
+}
+
+test "horizontal-rule band table extraction without vertical lines" {
+    // 3 horizontal rules (filled thin bars) forming 2 rows, no vertical lines.
+    let content = "q 0 0 0 rg 50 680 300 1 re f 50 640 300 1 re f 50 600 300 1 re f Q BT /F2 10 Tf 1 0 0 1 60 655 Tm (Parameter) Tj 1 0 0 1 240 655 Tm (Rating) Tj /F1 10 Tf 1 0 0 1 60 615 Tm (Voltage) Tj 1 0 0 1 240 615 Tm (48 V) Tj ET"
+    let d = open(plain_page(content))?
+    let found = d.tables(0)?
+    assert found.len() == 1
+    assert found[0].rows == 2
+    assert found[0].cols == 2
+    assert found[0].cell(0, 0) == Option<str>.Some("Parameter")
+    assert found[0].cell(1, 1) == Option<str>.Some("48 V")
+}
+
+test "markdown renders headings, paragraphs, bullets, code blocks, and deduplicates table cells" {
+    let content = "q 0 0 0 RG 1 w 50 560 m 350 560 l S 50 520 m 350 520 l S 50 480 m 350 480 l S 50 480 m 50 560 l S 200 480 m 200 560 l S 350 480 m 350 560 l S Q BT /F2 20 Tf 1 0 0 1 50 740 Tm (Technical Overview) Tj /F1 10 Tf 1 0 0 1 50 700 Tm (First line of the introduction paragraph) Tj 1 0 0 1 50 686 Tm (continues cleanly onto the next line.) Tj 1 0 0 1 50 650 Tm (- First feature item) Tj 1 0 0 1 50 636 Tm (- Second feature item) Tj /F3 10 Tf 1 0 0 1 50 600 Tm (let x = 42) Tj /F2 10 Tf 1 0 0 1 60 535 Tm (Key) Tj 1 0 0 1 210 535 Tm (Unit) Tj /F1 10 Tf 1 0 0 1 60 495 Tm (Mass) Tj 1 0 0 1 210 495 Tm (22 kg) Tj ET"
+    let d = open(plain_page(content))?
+    let md = d.markdown()?
+    assert md.contains("# Technical Overview")
+    assert md.contains("First line of the introduction paragraph continues cleanly onto the next line.")
+    assert md.contains("- First feature item\n- Second feature item")
+    assert md.contains("```\nlet x = 42\n```")
+    assert md.contains("| Key | Unit |\n| --- | --- |\n| Mass | 22 kg |")
+    // Table cells must not be duplicated outside the Markdown table.
+    let first_mass = std.bytes.find(std.bytes.of_str(md), 0, md.len(), b"Mass")
+    let second_mass = std.bytes.find(std.bytes.of_str(md), first_mass + 4, md.len(), b"Mass")
+    assert second_mass == md.len()
+}
+
+test "inspect classifies digital text and empty pages cleanly" {
+    let text_pdf = plain_page("BT /F1 11 Tf 50 700 Td (This page contains clear digital prose ready for extraction.) Tj ET")
+    let d1 = open(text_pdf)?
+    let info1 = d1.inspect(0)?
+    assert info1.kind == .Text
+    assert !info1.needs_ocr
+    assert info1.readable >= 50
+    assert info1.images == 0
+
+    let empty_pdf = plain_page("")
+    let d2 = open(empty_pdf)?
+    let info2 = d2.inspect(0)?
+    assert info2.kind == .Empty
+    assert !info2.needs_ocr
+}
+
+test "inspect detects scan with unread bilevel image" {
+    // Full-page 1-bit image XObject (object 8) covering 500x700 on 600x800 page.
+    let img_obj = "<< /Type /XObject /Subtype /Image /Width 100 /Height 100 /BitsPerComponent 1 /ColorSpace /DeviceGray /Length 4 >>\nstream\n1234\nendstream"
+    let content = "q 500 0 0 700 50 50 cm /Im1 Do Q"
+    let pdf = plain_page(content, "/XObject << /Im1 8 0 R >>", [img_obj])
+    let d = open(pdf)?
+    let info = d.inspect(0)?
+    assert info.kind == .Scan
+    assert info.needs_ocr
+    assert info.images == 1
+    assert info.image_coverage > 0.6
+    let has_unread = for a in info.ocr_areas { if a.reason == .UnreadPicture { break true } } else { false }
+    assert has_unread
+}
+
+test "inspect detects poor OCR text layer vs usable OCR text layer over scan" {
+    let img_obj = "<< /Type /XObject /Subtype /Image /Width 100 /Height 100 /BitsPerComponent 1 /ColorSpace /DeviceGray /Length 4 >>\nstream\n1234\nendstream"
+    // Noisy invisible Tr=3 OCR layer with scrambled tokens and 1-letter fragments.
+    let noisy = "q 500 0 0 700 50 50 cm /Im1 Do Q BT 3 Tr /F1 10 Tf 60 700 Td (a b c xY1 zQ2 m!n p?q r@s t#u v w k j) Tj ET"
+    let d_poor = open(plain_page(noisy, "/XObject << /Im1 8 0 R >>", [img_obj.clone()]))?
+    let info_poor = d_poor.inspect(0)?
+    assert info_poor.layer_poor
+    assert info_poor.needs_ocr
+    let has_poor = for a in info_poor.ocr_areas { if a.reason == .PoorLayer { break true } } else { false }
+    assert has_poor
+
+    // Clean invisible Tr=3 OCR layer with >= 50 readable characters of normal prose.
+    let clean = "q 500 0 0 700 50 50 cm /Im1 Do Q BT 3 Tr /F1 10 Tf 60 700 Td (This scanned document already contains a clean searchable text layer with normal words.) Tj ET"
+    let d_good = open(plain_page(clean, "/XObject << /Im1 8 0 R >>", [img_obj]))?
+    let info_good = d_good.inspect(0)?
+    assert !info_good.layer_poor
+    assert !info_good.needs_ocr
+}
+
+test "inspect detects undecodable font characters" {
+    // Custom ToUnicode mapping bytes 0x41..0x48 to Private Use Area U+E001..U+E008.
+    let cmap = "begincmap\n1 begincodespacerange\n<00> <FF>\nendcodespacerange\n8 beginbfchar\n<41> <E001>\n<42> <E002>\n<43> <E003>\n<44> <E004>\n<45> <E005>\n<46> <E006>\n<47> <E007>\n<48> <E008>\nendbfchar\nendcmap"
+    let objs: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 600 800] >>",
+        "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+        "<< /Length 64 >>\nstream\nBT /F1 12 Tf 50 700 Td (ABCDEFGH ABCDEFGH ABCDEFGH ABCDEFGH) Tj ET\nendstream",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /CustomFont /ToUnicode 6 0 R >>",
+        "<< /Length ${cmap.len()} >>\nstream\n$cmap\nendstream",
+    ]
+    let d = open(file_of(objs))?
+    let info = d.inspect(0)?
+    assert info.unreadable >= 24
+    assert info.needs_ocr
+    let has_undecodable = for a in info.ocr_areas { if a.reason == .Undecodable { break true } } else { false }
+    assert has_undecodable
+}
+
+test "inspect detects vector drawn text as scan needing OCR" {
+    // Draw 35 glyph-sized Bezier curve outlines arranged in a horizontal row (no font text).
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("q 0 0 0 rg ")
+    for i in 0u64..35 {
+        let x = 40 + i * 12
+        buf.push_str("$x 700 m ${x + 2} 712 ${x + 6} 712 ${x + 8} 700 c ${x + 6} 696 ${x + 2} 696 $x 700 c f ")
+    }
+    buf.push_str("Q")
+    let content = std.text.from_utf8_lossy(buf)
+    let d = open(plain_page(content))?
+    let info = d.inspect(0)?
+    assert info.kind == .Scan
+    assert info.needs_ocr
+    let has_drawn = for a in info.ocr_areas { if a.reason == .DrawnText { break true } } else { false }
+    assert has_drawn
+}
+
+test "inspect detects visible annotation appearance text" {
+    let ap_stream = "BT /F1 10 Tf 5 5 Td (Reviewer comment with plenty of text inside annotation) Tj ET"
+    let objs: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 600 800] >>",
+        "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Annots [6 0 R] /Resources << /Font << /F1 5 0 R >> >> >>",
+        "<< /Length 50 >>\nstream\nBT /F1 12 Tf 50 700 Td (Main body document text) Tj ET\nendstream",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        "<< /Type /Annot /Subtype /FreeText /Rect [50 600 300 650] /F 4 /AP << /N 7 0 R >> >>",
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 250 50] /Length ${ap_stream.len()} >>\nstream\n$ap_stream\nendstream",
+    ]
+    let d = open(file_of(objs))?
+    let info = d.inspect(0)?
+    assert info.needs_ocr
+    let has_annot = for a in info.ocr_areas { if a.reason == .AnnotationText { break true } } else { false }
+    assert has_annot
+}
+
+test "markdown orders two-column pages left column before right column" {
+    let s = "BT /F1 10 Tf "
+    s.push("1 0 0 1 50 720 Tm (Left line one) Tj ")
+    s.push("1 0 0 1 340 720 Tm (Right line one) Tj ")
+    s.push("1 0 0 1 50 704 Tm (Left line two) Tj ")
+    s.push("1 0 0 1 340 704 Tm (Right line two) Tj ")
+    s.push("1 0 0 1 50 688 Tm (Left line three) Tj ")
+    s.push("1 0 0 1 340 688 Tm (Right line three) Tj ET")
+    let d = open(plain_page(s))?
+    let md = d.markdown_page(0)?
+    let bytes = std.bytes.of_str(md)
+    let left_end = std.bytes.find(bytes, 0, bytes.len(), b"Left line three")
+    let right_start = std.bytes.find(bytes, 0, bytes.len(), b"Right line one")
+    assert left_end < bytes.len()
+    assert right_start < bytes.len()
+    assert left_end < right_start
+}
+
+test "text strategy extracts borderless column-aligned tables" {
+    let s = "BT /F1 10 Tf "
+    s.push("1 0 0 1 50 700 Tm (Item) Tj 1 0 0 1 200 700 Tm (Qty) Tj ")
+    s.push("1 0 0 1 50 680 Tm (Bolts) Tj 1 0 0 1 200 680 Tm (12) Tj ")
+    s.push("1 0 0 1 50 660 Tm (Nuts) Tj 1 0 0 1 200 660 Tm (24) Tj ET")
+    let d = open(plain_page(s))?
+    let found = d.tables(0, TableOptions { strategy: .Text })?
+    assert found.len() == 1
+    assert found[0].rows >= 3
+    assert found[0].cols == 2
+    assert found[0].to_markdown().contains("| Bolts | 12 |")
+}

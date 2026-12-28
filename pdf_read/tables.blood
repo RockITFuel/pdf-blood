@@ -1,0 +1,944 @@
+/// Structured table extraction from drawn rules, open-border grids, horizontal-rule bands,
+/// and aligned text columns.
+/// Core edge snapping, joining, open-border closure, intersection grid, cell finding,
+/// and union-find grouping ported from ohernandezdev/pdfblood (MIT, Omar Hernandez).
+namespace pdf.read
+
+priv const MAX_EDGES: u64 = 100_000
+priv const MAX_INTERSECTIONS: u64 = 100_000
+priv const MAX_TABLE_WORK: u64 = 50_000_000
+priv const MAX_CELLS: u64 = 200_000
+priv const STRAIGHT: f64 = 0.035
+priv const THIN_RULE: f64 = 4.0
+
+@derive(Copy, Eq, Show)
+pub enum TableStrategy {
+    /// Tries ruled tables first, then horizontal-rule/zebra-band tables, then aligned text tables.
+    Auto
+    /// Uses drawn lines and rectangle edges.
+    Lines
+    /// Uses only stroked lines and thin filled rules (ignores shaded box borders).
+    LinesStrict
+    /// Infers grid boundaries from word column/row alignment.
+    Text
+}
+
+@derive(Copy)
+pub struct TableOptions {
+    pub strategy: TableStrategy = .Auto
+    pub snap_tolerance: f64 = 3.0
+    pub join_tolerance: f64 = 3.0
+    pub edge_min_length: f64 = 3.0
+    pub intersection_tolerance: f64 = 3.0
+    pub min_words_vertical: u64 = 3
+    pub min_words_horizontal: u64 = 1
+}
+
+/// An extracted table in top-down display coordinates.
+pub struct Table {
+    pub box: Box
+    pub rows: u64
+    pub cols: u64
+    /// Row-major `rows * cols` cells; `None` when a merged/absent grid slot has no cell.
+    pub cells: Vec<Option<str>>
+    /// Left x of each column.
+    pub col_edges: Vec<f64>
+    /// Top y of each row.
+    pub row_edges: Vec<f64>
+}
+
+pub fn Table.cell(t: Table, row: u64, col: u64) -> Option<str> {
+    if row >= t.rows || col >= t.cols { return .None }
+    t.cells[row * t.cols + col].clone()
+}
+
+/// Renders the table as a GitHub-Flavored Markdown pipe table, dropping completely empty rows and columns.
+pub fn Table.to_markdown(t: Table) -> str {
+    let used_cols: Vec<u64> = []
+    for c in 0..t.cols {
+        for r in 0..t.rows {
+            if t.cells[r * t.cols + c] is .Some(text) {
+                if !text.is_empty() { used_cols.push(c); break }
+            }
+        }
+    }
+    if used_cols.is_empty() { return "" }
+    let out = std.bytes.Bytes.new()
+    let written: u64 = 0
+    for r in 0..t.rows {
+        let any = for c in used_cols {
+            if t.cells[r * t.cols + c] is .Some(text) { if !text.is_empty() { break true } }
+        } else { false }
+        if !any { continue }
+        if written > 0 { out.push_byte('\n') }
+        out.push_byte('|')
+        for c in used_cols {
+            out.push_byte(' ')
+            if t.cells[r * t.cols + c] is .Some(text) { push_md_cell(mut out, text) }
+            out.push_str(" |")
+        }
+        if written == 0 {
+            out.push_str("\n|")
+            for _ in used_cols { out.push_str(" --- |") }
+        }
+        written += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn push_md_cell(mut out: std.bytes.Bytes, text: str) {
+    let bytes = std.bytes.of_str(text)
+    for b in bytes {
+        if b == '|' { out.push_byte('\\'); out.push_byte('|') }
+        else if b == '\n' || b == '\r' { out.push_byte(' ') }
+        else { out.push_byte(b) }
+    }
+}
+
+/// A vertical edge at `pos` spanning `[start, end]` in y, or a horizontal edge at `pos` spanning `[start, end]` in x.
+@derive(Copy)
+priv struct Edge { pos: f64, start: f64, end: f64 }
+
+priv struct EdgeSet { vertical: Vec<Edge>, horizontal: Vec<Edge> }
+
+priv fn EdgeSet.new() -> EdgeSet { EdgeSet { vertical: [], horizontal: [] } }
+
+/// Extracts structured tables from `page` (0-indexed).
+pub fn Document.tables(mut d: Document, page: u64, options: TableOptions = TableOptions {}) -> Vec<Table> fails { Error } {
+    if page >= d.pages.len() { fail .NoSuchPage }
+    let items = d.text(page)?
+    let words = d.page_words(page, items)
+    let drawing = d.drawing(page)?
+    let frame = PageFrame.of(d.pages[page])
+    extract_tables_from(frame, words, drawing, options)
+}
+
+/// Shared entry point used by both `Document.tables` and `Document.markdown_page` so text and drawing are parsed once.
+fn extract_tables_from(frame: PageFrame, words: [PageWord], drawing: Drawing, options: TableOptions) -> Vec<Table> {
+    if words.is_empty() { return [] }
+    match options.strategy {
+        .Lines => {
+            let edges = collect_drawn_edges(frame, drawing, false)
+            find_grid_tables(edges, words, options, true)
+        },
+        .LinesStrict => {
+            let edges = collect_drawn_edges(frame, drawing, true)
+            find_grid_tables(edges, words, options, false)
+        },
+        .Text => {
+            let edges = collect_word_edges(words, options)
+            let found = find_grid_tables(edges, words, options, false)
+            [t.clone() for t in found if is_real_table(t)]
+        },
+        .Auto => {
+            let drawn = collect_drawn_edges(frame, drawing, false)
+            let ruled = find_grid_tables(drawn, words, options, true)
+            let kept: Vec<Table> = []
+            for t in ruled { if is_real_table(t) { kept.push(t.clone()) } }
+            // Horizontal-ruled / zebra-band tables without vertical rules (common in technical datasheets).
+            let h_tables = find_horizontal_band_tables(drawn.horizontal, words, kept, options)
+            for t in h_tables { if is_real_table(t) { kept.push(t.clone()) } }
+            // Sort tables top-to-bottom, left-to-right.
+            kept.sort_by { a, b =>
+                if (a.box.y0 - b.box.y0).abs() > 4.0 { order_f64(a.box.y0, b.box.y0) } else { order_f64(a.box.x0, b.box.x0) }
+            }
+            kept
+        },
+    }
+}
+
+/// Whether a table has real tabular content: >= 2 non-empty rows, >= 2 non-empty cols,
+/// reasonable fill density, and not a decorative frame around long prose paragraphs.
+fn is_real_table(t: Table) -> bool {
+    if t.rows < 2 || t.cols < 2 { return false }
+    let non_empty_cols: u64 = 0
+    for c in 0..t.cols {
+        for r in 0..t.rows {
+            if t.cells[r * t.cols + c] is .Some(text) {
+                if !text.is_empty() { non_empty_cols += 1; break }
+            }
+        }
+    }
+    let non_empty_rows: u64 = 0
+    let filled: u64 = 0
+    let longest: u64 = 0
+    for r in 0..t.rows {
+        let any = false
+        for c in 0..t.cols {
+            if t.cells[r * t.cols + c] is .Some(text) {
+                if !text.is_empty() {
+                    any = true
+                    filled += 1
+                    if text.len() > longest { longest = text.len() }
+                }
+            }
+        }
+        if any { non_empty_rows += 1 }
+    }
+    non_empty_cols >= 2 && non_empty_rows >= 2 && !(longest > 600 && filled < 8) && filled * 5 >= t.rows * t.cols
+}
+
+// ---- Drawn edges from `Drawing` ----
+
+priv fn is_filled(p: Paint) -> bool {
+    match p { .Fill | .EvenOddFill | .FillStroke | .EvenOddFillStroke | .CloseFillStroke | .CloseEvenOddFillStroke => true, _ => false }
+}
+
+priv fn is_stroked(p: Paint) -> bool {
+    match p { .Stroke | .CloseStroke | .FillStroke | .EvenOddFillStroke | .CloseFillStroke | .CloseEvenOddFillStroke => true, _ => false }
+}
+
+priv fn collect_drawn_edges(frame: PageFrame, drawing: Drawing, strict: bool) -> EdgeSet {
+    let out = EdgeSet.new()
+    let ctm = IDENTITY
+    let saved_ctm: Vec<[f64; 6]> = []
+    let fill_col: u32 = 0
+    let stroke_col: u32 = 0
+    let saved_fill: Vec<u32> = []
+    let saved_stroke: Vec<u32> = []
+    let form_ctms: Vec<[f64; 6]> = []
+    let dark_areas: Vec<Box> = []
+    let at = Cursor.new()
+    while drawing.next(mut at) is .Some(step) {
+        if out.vertical.len() + out.horizontal.len() >= MAX_EDGES { break }
+        match step {
+            .Save => {
+                saved_ctm.push(ctm)
+                saved_fill.push(fill_col)
+                saved_stroke.push(stroke_col)
+            },
+            .Restore => {
+                ctm = saved_ctm.pop() ?? IDENTITY
+                fill_col = saved_fill.pop() ?? 0
+                stroke_col = saved_stroke.pop() ?? 0
+            },
+            .Transform(m) => ctm = times(ctm, m),
+            .FormBegin(maybe_m) => {
+                form_ctms.push(ctm)
+                if maybe_m is .Some(m) {
+                    ctm = times(ctm, [m[0].to_f64(), m[1].to_f64(), m[2].to_f64(), m[3].to_f64(), m[4].to_f64(), m[5].to_f64()])
+                }
+            },
+            .FormEnd => ctm = form_ctms.pop() ?? IDENTITY,
+            .FillColour(c) => fill_col = c,
+            .StrokeColour(c) => stroke_col = c,
+            .Path { paint, from, to, .. } => {
+                if paint == .Nothing { continue }
+                let filled = is_filled(paint)
+                let stroked = is_stroked(paint)
+                let fill_visible = filled && fill_col != 0xffffff
+                let stroke_visible = stroked && stroke_col != 0xffffff
+                let pts = drawing.points(from, to)
+                extract_path_edges(frame, ctm, pts, filled, stroked, fill_visible, stroke_visible, strict, mut dark_areas, mut out)
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+priv fn visible_over_dark(b: Box, dark: [Box]) -> bool {
+    for d in dark { if Box.overlaps(b, d) { return true } }
+    false
+}
+
+priv fn push_segment_edge(mut out: EdgeSet, a: (f64, f64), b: (f64, f64)) {
+    let x0 = std.f64.min(a.0, b.0)
+    let x1 = std.f64.max(a.0, b.0)
+    let y0 = std.f64.min(a.1, b.1)
+    let y1 = std.f64.max(a.1, b.1)
+    let dx = x1 - x0
+    let dy = y1 - y0
+    if dx < 0.5 && dy < 0.5 { return }
+    if dy <= STRAIGHT * dx {
+        out.horizontal.push(Edge { pos: (y0 + y1) * 0.5, start: x0, end: x1 })
+    } else if dx <= STRAIGHT * dy {
+        out.vertical.push(Edge { pos: (x0 + x1) * 0.5, start: y0, end: y1 })
+    }
+}
+
+priv fn extract_path_edges(
+    frame: PageFrame,
+    ctm: [f64; 6],
+    pts: [f32],
+    filled: bool,
+    stroked: bool,
+    fill_visible: bool,
+    stroke_visible: bool,
+    strict: bool,
+    mut dark_areas: Vec<Box>,
+    mut out: EdgeSet,
+) {
+    let segs: Vec<((f64, f64), (f64, f64))> = []
+    let min_x = 1.0e18
+    let min_y = 1.0e18
+    let max_x = -1.0e18
+    let max_y = -1.0e18
+    let cur: (f64, f64) = (0.0, 0.0)
+    let start: (f64, f64) = (0.0, 0.0)
+    let has_cur = false
+    let has_curve = false
+    let i: u64 = 0
+    while i < pts.len() {
+        let code = pts[i]
+        i += 1
+        if code == MOVE && i + 1 < pts.len() {
+            let raw = apply_matrix(ctm, pts[i].to_f64(), pts[i + 1].to_f64())
+            let p = frame.point(raw.0, raw.1)
+            cur = p
+            start = p
+            has_cur = true
+            min_x = std.f64.min(min_x, p.0); max_x = std.f64.max(max_x, p.0)
+            min_y = std.f64.min(min_y, p.1); max_y = std.f64.max(max_y, p.1)
+            i += 2
+        } else if code == LINE && i + 1 < pts.len() {
+            let raw = apply_matrix(ctm, pts[i].to_f64(), pts[i + 1].to_f64())
+            let p = frame.point(raw.0, raw.1)
+            if has_cur { segs.push((cur, p)) }
+            cur = p
+            has_cur = true
+            min_x = std.f64.min(min_x, p.0); max_x = std.f64.max(max_x, p.0)
+            min_y = std.f64.min(min_y, p.1); max_y = std.f64.max(max_y, p.1)
+            i += 2
+        } else if code == CURVE && i + 5 < pts.len() {
+            has_curve = true
+            let raw = apply_matrix(ctm, pts[i + 4].to_f64(), pts[i + 5].to_f64())
+            cur = frame.point(raw.0, raw.1)
+            has_cur = true
+            i += 6
+        } else if code == CLOSE {
+            if has_cur && ((cur.0 - start.0).abs() > 0.01 || (cur.1 - start.1).abs() > 0.01) {
+                segs.push((cur, start))
+            }
+            cur = start
+        } else {
+            break
+        }
+    }
+    if segs.is_empty() || min_x > max_x { return }
+    let bbox = Box { x0: min_x, y0: min_y, x1: max_x, y1: max_y }
+    let seen = stroke_visible || fill_visible || ((filled || stroked) && visible_over_dark(bbox, dark_areas))
+    if fill_visible && bbox.width() > THIN_RULE && bbox.height() > THIN_RULE && dark_areas.len() < 2000 {
+        dark_areas.push(bbox)
+    }
+    if !seen { return }
+    // Thin filled rectangle -> collapse to a single centerline rule.
+    if !has_curve && filled && segs.len() <= 5 && (bbox.width() <= THIN_RULE || bbox.height() <= THIN_RULE) {
+        if bbox.height() <= bbox.width() {
+            if bbox.width() >= 1.0 { out.horizontal.push(Edge { pos: (bbox.y0 + bbox.y1) * 0.5, start: bbox.x0, end: bbox.x1 }) }
+        } else {
+            if bbox.height() >= 1.0 { out.vertical.push(Edge { pos: (bbox.x0 + bbox.x1) * 0.5, start: bbox.y0, end: bbox.y1 }) }
+        }
+        return
+    }
+    if strict && !stroked { return }
+    for seg in segs {
+        if out.vertical.len() + out.horizontal.len() >= MAX_EDGES { return }
+        push_segment_edge(mut out, seg.0, seg.1)
+    }
+}
+
+// ---- Snap, join, open borders ----
+
+/// Moves every edge of a group of near positions to the group's Neumaier-compensated mean.
+priv fn snap_edges(mut edges: Vec<Edge>, tolerance: f64) {
+    if tolerance <= 0.0 || edges.len() < 2 { return }
+    edges.sort_by { a, b => order_f64(a.pos, b.pos) }
+    let n = edges.len()
+    let from: u64 = 0
+    while from < n {
+        let to = from + 1
+        while to < n && edges[to].pos <= edges[to - 1].pos + tolerance { to += 1 }
+        let sum = 0.0
+        let carry = 0.0
+        for i in from..to {
+            let v = edges[i].pos
+            let t = sum + v
+            if sum.abs() >= v.abs() { carry += (sum - t) + v } else { carry += (v - t) + sum }
+            sum = t
+        }
+        let mean = (sum + carry) / (to - from).to_f64()
+        for i in from..to { edges[i].pos = mean }
+        from = to
+    }
+}
+
+/// Merges collinear edges within `tolerance` and drops edges shorter than `min_length`.
+priv fn join_edges(mut edges: Vec<Edge>, tolerance: f64, min_length: f64) {
+    edges.sort_by { a, b =>
+        if a.pos != b.pos { order_f64(a.pos, b.pos) }
+        else if a.start != b.start { order_f64(a.start, b.start) }
+        else { order_f64(a.end, b.end) }
+    }
+    let kept: u64 = 0
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if kept > 0 && edges[kept - 1].pos == e.pos && e.start <= edges[kept - 1].end + tolerance {
+            if e.end > edges[kept - 1].end { edges[kept - 1].end = e.end }
+        } else {
+            edges[kept] = e
+            kept += 1
+        }
+    }
+    edges.truncate(kept)
+    let long: u64 = 0
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if e.end - e.start >= min_length {
+            edges[long] = e
+            long += 1
+        }
+    }
+    edges.truncate(long)
+}
+
+/// Closes open left/right table borders when >= 3 horizontal rules share the same span and have interior vertical lines.
+priv fn close_open_borders(mut vertical: Vec<Edge>, horizontal: [Edge], tolerance: f64) {
+    if horizontal.len() < 3 || horizontal.len() > 4000 || vertical.is_empty() || vertical.len() > 4000 { return }
+    let order = horizontal.to_vec()
+    order.sort_by { a, b =>
+        if a.start != b.start { order_f64(a.start, b.start) }
+        else if a.end != b.end { order_f64(a.end, b.end) }
+        else { order_f64(a.pos, b.pos) }
+    }
+    let added: Vec<Edge> = []
+    let from: u64 = 0
+    while from < order.len() {
+        let to = from + 1
+        while to < order.len() && (order[to].start - order[from].start).abs() <= tolerance && (order[to].end - order[from].end).abs() <= tolerance { to += 1 }
+        if to - from >= 3 {
+            let left = order[from].start
+            let right = order[from].end
+            let top = order[from].pos
+            let bottom = order[from].pos
+            for i in from..to {
+                top = std.f64.min(top, order[i].pos)
+                bottom = std.f64.max(bottom, order[i].pos)
+            }
+            let inside = false
+            let bordered = false
+            for v in vertical {
+                let crossed: u64 = 0
+                for i in from..to {
+                    if v.start <= order[i].pos + tolerance && v.end >= order[i].pos - tolerance { crossed += 1 }
+                }
+                if crossed < 2 { continue }
+                if v.pos > left + tolerance && v.pos < right - tolerance {
+                    if crossed == to - from { inside = true }
+                } else if (v.pos - left).abs() <= tolerance || (v.pos - right).abs() <= tolerance {
+                    bordered = true
+                }
+            }
+            if inside && !bordered {
+                added.push(Edge { pos: left, start: top, end: bottom })
+                added.push(Edge { pos: right, start: top, end: bottom })
+            }
+        }
+        from = to
+    }
+    for e in added { vertical.push(e) }
+}
+
+// ---- Intersections, cells, grouping ----
+
+@derive(Copy)
+priv struct Meet { x: f64, y: f64, vertical: u32, horizontal: u32 }
+
+priv struct Grid { points: Vec<Meet>, chain: Vec<(u32, u32)> }
+
+@derive(Copy)
+priv struct Crossing { x: f64, y: f64, vertical: u32, horizontal: u32 }
+
+@derive(Copy)
+priv struct Cell { a: u32, b: u32, c: u32, d: u32 }
+
+@derive(Copy)
+priv struct Member { group: u32, x0: f64, top: f64, x1: f64, bottom: f64 }
+
+@derive(Copy)
+priv struct GroupSpan { from: u64, to: u64, top: f64, left: f64 }
+
+priv fn build_intersections(vertical: [Edge], horizontal: [Edge], ix: f64, iy: f64) -> Option<Grid> {
+    let found: Vec<Crossing> = []
+    let work: u64 = 0
+    let n = horizontal.len()
+    for v in 0..vertical.len() {
+        let e = vertical[v]
+        let low: u64 = 0
+        let high = n
+        while low < high {
+            let mid = (low + high) / 2
+            if horizontal[mid].pos + iy < e.start { low = mid + 1 } else { high = mid }
+        }
+        let h = low
+        while h < n {
+            let other = horizontal[h]
+            if !(e.start <= other.pos + iy) { h += 1; continue }
+            if !(e.end >= other.pos - iy) { break }
+            work += 1
+            if work > MAX_TABLE_WORK { return .None }
+            if e.pos >= other.start - ix && e.pos <= other.end + ix {
+                if found.len() >= MAX_INTERSECTIONS { return .None }
+                found.push(Crossing { x: e.pos, y: other.pos, vertical: v.to_u32(), horizontal: h.to_u32() })
+            }
+            h += 1
+        }
+    }
+    found.sort_by { a, b =>
+        if a.x != b.x { order_f64(a.x, b.x) }
+        else if a.y != b.y { order_f64(a.y, b.y) }
+        else if a.vertical != b.vertical { a.vertical.cmp(b.vertical) }
+        else { a.horizontal.cmp(b.horizontal) }
+    }
+    let grid = Grid { points: [], chain: [(0u32, 0u32)] }
+    for c in found {
+        let m = grid.points.len()
+        if m == 0 || grid.points[m - 1].x != c.x || grid.points[m - 1].y != c.y {
+            grid.points.push(Meet { x: c.x, y: c.y, vertical: 0, horizontal: 0 })
+        }
+        let at = grid.points.len() - 1
+        let vhead = grid.points[at].vertical
+        if vhead == 0 || grid.chain[vhead.to_u64()].0 != c.vertical {
+            grid.points[at].vertical = grid.chain.len().to_u32()
+            grid.chain.push((c.vertical, vhead))
+        }
+        let hhead = grid.points[at].horizontal
+        if hhead == 0 || grid.chain[hhead.to_u64()].0 != c.horizontal {
+            grid.points[at].horizontal = grid.chain.len().to_u32()
+            grid.chain.push((c.horizontal, hhead))
+        }
+    }
+    .Some(grid)
+}
+
+priv fn connected(grid: Grid, a: u32, b: u32, mut work: u64) -> bool {
+    let i = a
+    while i != 0 {
+        let edge = grid.chain[i.to_u64()]
+        let j = b
+        while j != 0 {
+            let other = grid.chain[j.to_u64()]
+            work += 1
+            if other.0 == edge.0 { return true }
+            j = other.1
+        }
+        i = edge.1
+    }
+    false
+}
+
+priv fn point_at(grid: Grid, x: f64, y: f64) -> Option<u64> {
+    let low: u64 = 0
+    let high = grid.points.len()
+    while low < high {
+        let mid = (low + high) / 2
+        let p = grid.points[mid]
+        if p.x < x || (p.x == x && p.y < y) { low = mid + 1 } else { high = mid }
+    }
+    if low < grid.points.len() && grid.points[low].x == x && grid.points[low].y == y { .Some(low) } else { .None }
+}
+
+priv fn find_cells(grid: Grid) -> Option<Vec<Cell>> {
+    let n = grid.points.len()
+    let rows: Vec<u32> = [i.to_u32() for i in 0..n]
+    rows.sort_by { a, b =>
+        let p = grid.points[a.to_u64()]
+        let q = grid.points[b.to_u64()]
+        if p.y != q.y { order_f64(p.y, q.y) } else { order_f64(p.x, q.x) }
+    }
+    let place: Vec<u32> = Vec.filled(n, 0u32)
+    for i in 0..n { place[rows[i].to_u64()] = i.to_u32() }
+    let cells: Vec<Cell> = []
+    let work: u64 = 0
+    for p in 0..n {
+        let corner = grid.points[p]
+        let b = p + 1
+        let found = false
+        while !found && b < n && grid.points[b].x == corner.x {
+            let below = grid.points[b]
+            work += 1
+            if connected(grid, corner.vertical, below.vertical, mut work) {
+                let r = place[p].to_u64() + 1
+                while r < n {
+                    let right = grid.points[rows[r].to_u64()]
+                    if right.y != corner.y { break }
+                    work += 1
+                    if work > MAX_TABLE_WORK { return .None }
+                    if connected(grid, corner.horizontal, right.horizontal, mut work) {
+                        if point_at(grid, right.x, below.y) is .Some(q) {
+                            let far = grid.points[q]
+                            if connected(grid, far.vertical, right.vertical, mut work) && connected(grid, far.horizontal, below.horizontal, mut work) {
+                                cells.push(Cell { a: p.to_u32(), b: rows[r], c: b.to_u32(), d: q.to_u32() })
+                                found = true
+                                break
+                            }
+                        }
+                    }
+                    r += 1
+                }
+            }
+            if work > MAX_TABLE_WORK { return .None }
+            b += 1
+        }
+    }
+    .Some(cells)
+}
+
+priv fn root_of(mut parent: Vec<u32>, i: u32) -> u32 {
+    let at = i
+    while parent[at.to_u64()] != at {
+        let up = parent[parent[at.to_u64()].to_u64()]
+        parent[at.to_u64()] = up
+        at = up
+    }
+    at
+}
+
+priv fn group_cells(grid: Grid, cells: [Cell], least: u64) -> (Vec<Member>, Vec<GroupSpan>) {
+    let n = grid.points.len()
+    let parent: Vec<u32> = [i.to_u32() for i in 0..n]
+    for cell in cells {
+        let a = root_of(mut parent, cell.a)
+        for other in [cell.b, cell.c, cell.d] {
+            let o = root_of(mut parent, other)
+            if o != a { parent[o.to_u64()] = a }
+        }
+    }
+    let members: Vec<Member> = Vec.with_capacity(cells.len())
+    for cell in cells {
+        let group = root_of(mut parent, cell.a)
+        let p = grid.points[cell.a.to_u64()]
+        let q = grid.points[cell.d.to_u64()]
+        members.push(Member { group, x0: p.x, top: p.y, x1: q.x, bottom: q.y })
+    }
+    members.sort_by { a, b =>
+        if a.group != b.group { a.group.cmp(b.group) }
+        else if a.top != b.top { order_f64(a.top, b.top) }
+        else { order_f64(a.x0, b.x0) }
+    }
+    let spans: Vec<GroupSpan> = []
+    let from: u64 = 0
+    for i in 0..members.len() {
+        if i + 1 == members.len() || members[i + 1].group != members[i].group {
+            if i + 1 - from >= least {
+                spans.push(GroupSpan { from, to: i + 1, top: members[from].top, left: members[from].x0 })
+            }
+            from = i + 1
+        }
+    }
+    spans.sort_by { a, b => if a.top != b.top { order_f64(a.top, b.top) } else { order_f64(a.left, b.left) } }
+    (members, spans)
+}
+
+priv fn index_of_f64(values: [f64], v: f64) -> u64 {
+    let low: u64 = 0
+    let high = values.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if values[mid] < v { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+priv fn find_grid_tables(edges: EdgeSet, words: [PageWord], options: TableOptions, open_borders: bool) -> Vec<Table> {
+    if edges.vertical.is_empty() || edges.horizontal.is_empty() { return [] }
+    let vertical = edges.vertical.clone()
+    let horizontal = edges.horizontal.clone()
+    snap_edges(mut vertical, options.snap_tolerance)
+    snap_edges(mut horizontal, options.snap_tolerance)
+    join_edges(mut vertical, options.join_tolerance, options.edge_min_length)
+    join_edges(mut horizontal, options.join_tolerance, options.edge_min_length)
+    if open_borders {
+        close_open_borders(mut vertical, horizontal, std.f64.max(options.intersection_tolerance, 1.0))
+        vertical.sort_by { a, b => if a.pos != b.pos { order_f64(a.pos, b.pos) } else { order_f64(a.start, b.start) } }
+    }
+    let .Some(grid) = build_intersections(vertical, horizontal, options.intersection_tolerance, options.intersection_tolerance) else { return [] }
+    if grid.points.len() < 4 { return [] }
+    let .Some(cells) = find_cells(grid) else { return [] }
+    let (members, spans) = group_cells(grid, cells, 2)
+    let out: Vec<Table> = []
+    for span in spans {
+        if build_table(members[span.from..span.to], words) is .Some(table) { out.push(table) }
+    }
+    out
+}
+
+priv fn build_table(members: [Member], words: [PageWord]) -> Option<Table> {
+    if members.is_empty() { return .None }
+    let xs: Vec<f64> = [m.x0 for m in members]
+    xs.sort_by { a, b => order_f64(a, b) }
+    let cols: u64 = 0
+    for i in 0..xs.len() {
+        if i == 0 || xs[i] != xs[cols - 1] { xs[cols] = xs[i]; cols += 1 }
+    }
+    xs.truncate(cols)
+    let rows: u64 = 0
+    for i in 0..members.len() {
+        if i == 0 || members[i].top != members[i - 1].top { rows += 1 }
+    }
+    if rows == 0 || cols == 0 || rows * cols > MAX_CELLS { return .None }
+    let cells: Vec<Option<str>> = Vec.filled(rows * cols, Option<str>.None)
+    let box = Box { x0: members[0].x0, y0: members[0].top, x1: members[0].x1, y1: members[0].bottom }
+    let tops: Vec<f64> = []
+    let row: u64 = 0
+    let from: u64 = 0
+    while from < members.len() {
+        let top = members[from].top
+        let to = from
+        let bottom = members[from].bottom
+        let left = members[from].x0
+        let right = members[from].x1
+        while to < members.len() && members[to].top == top {
+            bottom = std.f64.max(bottom, members[to].bottom)
+            left = std.f64.min(left, members[to].x0)
+            right = std.f64.max(right, members[to].x1)
+            to += 1
+        }
+        box = Box.union(box, Box { x0: left, y0: top, x1: right, y1: bottom })
+        let row_words: Vec<PageWord> = []
+        for w in words {
+            let cx = (w.box.x0 + w.box.x1) * 0.5
+            let cy = (w.box.y0 + w.box.y1) * 0.5
+            if cx >= left && cx < right && cy >= top && cy < bottom { row_words.push(w.clone()) }
+        }
+        for m in from..to {
+            let cell = members[m]
+            let cell_words: Vec<PageWord> = []
+            for w in row_words {
+                let cx = (w.box.x0 + w.box.x1) * 0.5
+                let cy = (w.box.y0 + w.box.y1) * 0.5
+                if cx >= cell.x0 && cx < cell.x1 && cy >= cell.top && cy < cell.bottom { cell_words.push(w.clone()) }
+            }
+            let text = join_words_text(cell_words)
+            cells[row * cols + index_of_f64(xs, cell.x0)] = .Some(text)
+        }
+        tops.push(top)
+        row += 1
+        from = to
+    }
+    .Some(Table { box, rows, cols, cells, col_edges: xs, row_edges: tops })
+}
+
+// ---- Horizontal-rule / zebra-band tables (no vertical lines) ----
+
+priv fn find_horizontal_band_tables(raw_horizontal: [Edge], words: [PageWord], existing: [Table], options: TableOptions) -> Vec<Table> {
+    if raw_horizontal.len() < 3 { return [] }
+    let horizontal = raw_horizontal.to_vec()
+    snap_edges(mut horizontal, options.snap_tolerance)
+    join_edges(mut horizontal, options.join_tolerance, 40.0)
+    if horizontal.len() < 3 || horizontal.len() > 4000 { return [] }
+    // Group horizontal rules with matching [start, end] span.
+    let order = horizontal.clone()
+    order.sort_by { a, b =>
+        if (a.start - b.start).abs() > 6.0 { order_f64(a.start, b.start) }
+        else if (a.end - b.end).abs() > 6.0 { order_f64(a.end, b.end) }
+        else { order_f64(a.pos, b.pos) }
+    }
+    let out: Vec<Table> = []
+    let from: u64 = 0
+    while from < order.len() {
+        let to = from + 1
+        while to < order.len() && (order[to].start - order[from].start).abs() <= 6.0 && (order[to].end - order[from].end).abs() <= 6.0 { to += 1 }
+        if to - from >= 3 {
+            let left = order[from].start
+            let right = order[from].end
+            let all_ys: Vec<f64> = []
+            for i in from..to {
+                left = std.f64.min(left, order[i].start)
+                right = std.f64.max(right, order[i].end)
+                if all_ys.is_empty() || order[i].pos - all_ys[all_ys.len() - 1] > 4.0 { all_ys.push(order[i].pos) }
+            }
+            // Split stacked groups when consecutive horizontal rules are separated by a tall chart/prose gap (> 85 pt).
+            if all_ys.len() >= 3 && right - left >= 60.0 {
+                let seg_start: u64 = 0
+                for k in 1..all_ys.len() + 1 {
+                    let is_break = k == all_ys.len() || (all_ys[k] - all_ys[k - 1] > 85.0)
+                    if is_break {
+                        if k - seg_start >= 3 {
+                            let ys = all_ys[seg_start..k].to_vec()
+                            let band_box = Box { x0: left, y0: ys[0], x1: right, y1: ys[ys.len() - 1] }
+                            let covered = for ex in existing { if Box.overlaps(band_box, ex.box) { break true } } else { false }
+                            if !covered {
+                                if infer_band_table(band_box, ys, words) is .Some(table) { out.push(table) }
+                            }
+                        }
+                        seg_start = k
+                    }
+                }
+            }
+        }
+        from = to
+    }
+    out
+}
+
+/// Given horizontal row boundaries `ys` spanning `band_box`, infers column splits from vertical whitespace gutters.
+priv fn infer_band_table(band_box: Box, ys: [f64], words: [PageWord]) -> Option<Table> {
+    let band_words: Vec<PageWord> = []
+    for w in words {
+        let cx = (w.box.x0 + w.box.x1) * 0.5
+        let cy = (w.box.y0 + w.box.y1) * 0.5
+        if cx >= band_box.x0 - 2.0 && cx <= band_box.x1 + 2.0 && cy >= band_box.y0 - 2.0 && cy <= band_box.y1 + 2.0 {
+            band_words.push(w.clone())
+        }
+    }
+    if band_words.len() < 4 { return .None }
+    // Collect X intervals of words, ignoring spanning rows that cover > 70% of the band width with a single long span.
+    let intervals: Vec<(f64, f64)> = []
+    let band_w = band_box.width()
+    for r in 0..ys.len() - 1 {
+        let r_words: Vec<PageWord> = []
+        for w in band_words {
+            let cy = (w.box.y0 + w.box.y1) * 0.5
+            if cy >= ys[r] && cy < ys[r + 1] { r_words.push(w.clone()) }
+        }
+        if r_words.is_empty() { continue }
+        r_words.sort_by { a, b => order_f64(a.box.x0, b.box.x0) }
+        // Group words within the row that are closer than 8 pt into phrases.
+        let phrase_start = r_words[0].box.x0
+        let phrase_end = r_words[0].box.x1
+        let row_spans: Vec<(f64, f64)> = []
+        for i in 1..r_words.len() {
+            let gap = r_words[i].box.x0 - phrase_end
+            let space_limit = std.f64.max(r_words[i].size * 0.9, 6.0)
+            if gap <= space_limit {
+                phrase_end = std.f64.max(phrase_end, r_words[i].box.x1)
+            } else {
+                row_spans.push((phrase_start, phrase_end))
+                phrase_start = r_words[i].box.x0
+                phrase_end = r_words[i].box.x1
+            }
+        }
+        row_spans.push((phrase_start, phrase_end))
+        // Skip single-cell banner rows spanning > 65% of the table width.
+        if row_spans.len() == 1 && (row_spans[0].1 - row_spans[0].0) > band_w * 0.65 { continue }
+        for sp in row_spans { intervals.push(sp) }
+    }
+    if intervals.len() < 4 { return .None }
+    intervals.sort_by { a, b => order_f64(a.0, b.0) }
+    let merged: Vec<(f64, f64)> = []
+    for sp in intervals {
+        if merged.is_empty() || sp.0 > merged[merged.len() - 1].1 + 5.0 {
+            merged.push(sp)
+        } else if sp.1 > merged[merged.len() - 1].1 {
+            let last = merged.len() - 1
+            merged[last] = (merged[last].0, sp.1)
+        }
+    }
+    if merged.len() < 2 { return .None }
+    let col_edges: Vec<f64> = [band_box.x0]
+    for i in 1..merged.len() {
+        col_edges.push((merged[i - 1].1 + merged[i].0) * 0.5)
+    }
+    let cols = col_edges.len()
+    let rows = ys.len() - 1
+    if rows * cols > MAX_CELLS { return .None }
+    let cells: Vec<Option<str>> = Vec.filled(rows * cols, Option<str>.None)
+    let row_edges: Vec<f64> = []
+    for r in 0..rows {
+        row_edges.push(ys[r])
+        for c in 0..cols {
+            let x0 = col_edges[c]
+            let x1 = if c + 1 < cols { col_edges[c + 1] } else { band_box.x1 + 2.0 }
+            let cell_words: Vec<PageWord> = []
+            for w in band_words {
+                let cx = (w.box.x0 + w.box.x1) * 0.5
+                let cy = (w.box.y0 + w.box.y1) * 0.5
+                if cx >= x0 && cx < x1 && cy >= ys[r] && cy < ys[r + 1] { cell_words.push(w.clone()) }
+            }
+            cells[r * cols + c] = .Some(join_words_text(cell_words))
+        }
+    }
+    .Some(Table { box: band_box, rows, cols, cells, col_edges, row_edges })
+}
+
+// ---- Word-aligned edges (`TableStrategy.Text`) ----
+
+@derive(Copy)
+priv struct WordCluster { kind: u8, from: u64, count: u64, pos: f64 }
+
+priv fn cluster_f64(values: [f64], kind: u8, mut members: Vec<u32>, mut clusters: Vec<WordCluster>) {
+    let order: Vec<(f64, u32)> = [(values[i], i.to_u32()) for i in 0..values.len()]
+    order.sort_by { a, b => if a.0 != b.0 { order_f64(a.0, b.0) } else { a.1.cmp(b.1) } }
+    let from = members.len()
+    for i in 0..order.len() {
+        if i > 0 && order[i].0 > order[i - 1].0 + 1.5 {
+            clusters.push(WordCluster { kind, from, count: members.len() - from, pos: order[i - 1].0 })
+            from = members.len()
+        }
+        members.push(order[i].1)
+    }
+    if members.len() > from {
+        clusters.push(WordCluster { kind, from, count: members.len() - from, pos: order[order.len() - 1].0 })
+    }
+}
+
+priv fn cluster_word_box(words: [PageWord], members: [u32]) -> Box {
+    let b = words[members[0].to_u64()].box
+    for m in members { b = Box.union(b, words[m.to_u64()].box) }
+    b
+}
+
+priv fn collect_word_edges(words: [PageWord], options: TableOptions) -> EdgeSet {
+    let out = EdgeSet.new()
+    if words.len() < 4 || words.len() > 20_000 { return out }
+    // Vertical column clusters (left, right, center).
+    let members: Vec<u32> = []
+    let clusters: Vec<WordCluster> = []
+    for kind in 0u8..3 {
+        let vals: Vec<f64> = [if kind == 0 { w.box.x0 } else if kind == 1 { w.box.x1 } else { (w.box.x0 + w.box.x1) * 0.5 } for w in words]
+        cluster_f64(vals, kind, mut members, mut clusters)
+    }
+    clusters.sort_by { a, b =>
+        if a.count != b.count { b.count.cmp(a.count) }
+        else if a.kind != b.kind { a.kind.cmp(b.kind) }
+        else { order_f64(a.pos, b.pos) }
+    }
+    let kept: Vec<Box> = []
+    for c in clusters {
+        if c.count < options.min_words_vertical { break }
+        let box = cluster_word_box(words, members[c.from..c.from + c.count])
+        let free = for other in kept { if Box.overlaps(box, other) { break false } } else { true }
+        if free { kept.push(box) }
+    }
+    if kept.len() >= 2 {
+        let top = kept[0].y0
+        let bottom = kept[0].y1
+        let right = kept[0].x1
+        for b in kept {
+            top = std.f64.min(top, b.y0)
+            bottom = std.f64.max(bottom, b.y1)
+            right = std.f64.max(right, b.x1)
+        }
+        for b in kept { out.vertical.push(Edge { pos: b.x0, start: top, end: bottom }) }
+        out.vertical.push(Edge { pos: right, start: top, end: bottom })
+        // Drop boundaries that cut through the middle of a word.
+        let clear: Vec<Edge> = []
+        for e in out.vertical {
+            let ok = for w in words {
+                if w.box.x0 < e.pos - 0.5 && w.box.x1 > e.pos + 0.5 && w.box.y0 < e.end && w.box.y1 > e.start { break false }
+            } else { true }
+            if ok { clear.push(e) }
+        }
+        out.vertical = move clear
+    }
+    // Horizontal row clusters.
+    let y_vals: Vec<f64> = [w.box.y0 for w in words]
+    let y_members: Vec<u32> = []
+    let y_clusters: Vec<WordCluster> = []
+    cluster_f64(y_vals, 0, mut y_members, mut y_clusters)
+    let row_boxes: Vec<Box> = []
+    for c in y_clusters {
+        if c.count >= options.min_words_horizontal { row_boxes.push(cluster_word_box(words, y_members[c.from..c.from + c.count])) }
+    }
+    if !row_boxes.is_empty() {
+        let left = row_boxes[0].x0
+        let right = row_boxes[0].x1
+        for b in row_boxes { left = std.f64.min(left, b.x0); right = std.f64.max(right, b.x1) }
+        for b in row_boxes {
+            out.horizontal.push(Edge { pos: b.y0, start: left, end: right })
+            out.horizontal.push(Edge { pos: b.y1, start: left, end: right })
+        }
+    }
+    out
+}

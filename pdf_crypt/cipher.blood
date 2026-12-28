@@ -212,14 +212,25 @@ pub fn rc4(key: [u8], data: [u8]) -> Vec<u8> {
     out
 }
 
-/// The hash of revision 6 for an empty password (ISO 32000-2, algorithm 2.B). It ends after 288 rounds at most: a last byte is
+priv fn push_bytes(mut out: Vec<u8>, data: [u8]) { for b in data { out.push(b) } }
+
+/// The hash of revision 6 (ISO 32000-2, algorithm 2.B). It ends after 288 rounds at most: a last byte is
 /// never above 255.
-pub fn hash_empty_password(t: Tables, salt: [u8]) -> Vec<u8> {
-    let k: Vec<u8> = std.crypto.sha256(salt).to_vec()
+pub fn hash_password(t: Tables, password: [u8], salt: [u8], extra: [u8]) -> Vec<u8> {
+    let initial: Vec<u8> = Vec.with_capacity(password.len() + salt.len() + extra.len())
+    push_bytes(mut initial, password)
+    push_bytes(mut initial, salt)
+    push_bytes(mut initial, extra)
+    let k: Vec<u8> = std.crypto.sha256(initial).to_vec()
     let round: u64 = 0
     loop {
-        let block: Vec<u8> = Vec.with_capacity(k.len() * 64)
-        for _ in 0u64..64 { block.append_copy(k) }
+        let piece_len = password.len() + k.len() + extra.len()
+        let block: Vec<u8> = Vec.with_capacity(piece_len * 64)
+        for _ in 0u64..64 {
+            push_bytes(mut block, password)
+            block.append_copy(k)
+            push_bytes(mut block, extra)
+        }
         let e = seal_blocks(t, k[0..16], k[16..32], block)
         let sum: u64 = 0
         for i in 0u64..16 { sum += e[i].to_u64() }
@@ -230,3 +241,6 @@ pub fn hash_empty_password(t: Tables, salt: [u8]) -> Vec<u8> {
     k.truncate(32)
     k
 }
+
+/// The hash of revision 6 for an empty password (ISO 32000-2, algorithm 2.B).
+pub fn hash_empty_password(t: Tables, salt: [u8]) -> Vec<u8> { hash_password(t, [], salt, []) }

@@ -20,31 +20,43 @@ priv struct Inherited { media: Option<[f64; 4]>, crop: Option<[f64; 4]>, rotate:
 /// A page tree of real files is two to four deep.
 priv const MAX_TREE_DEPTH: u64 = 64
 
-/// Opens a PDF. A file with damaged tables is searched for its objects; `repaired` says so.
+/// Opens a PDF. Owner-encrypted files with an empty user password open automatically;
+/// a file with damaged tables is searched for its objects (`repaired` says so).
 pub fn open(move data: Vec<u8>, limits: Limits = Limits {}) -> Document fails { Error } {
+    open_with_password(move data, [], limits)?
+}
+
+/// Opens a PDF using `password` if the file is encrypted with the Standard Security Handler.
+pub fn open_with_password(move data: Vec<u8>, password: [u8], limits: Limits = Limits {}) -> Document fails { Error } {
     let start = std.bytes.find(data, 0, std.num.min(data.len(), 1024), b"%PDF-")
     // Offsets count from the header, also when something was written before it.
     if start > 0 && start < std.num.min(data.len(), 1024) { data = data[start..].to_vec() }
     let first = last_startxref(data)
     let d = Document {
         data: move data, places: [], packs: Map.new<u32, Pack>(), trailer: pdf.object.Dict.new(), limits, unpack_left: limits.max_unpacked_bytes, operators: 0, exceeded: false, open_packs: 0, functions: 0,
-        misplaced: false, repaired: false, pages: [], resources: Resources.new(),
+        misplaced: false, repaired: false, pages: [], resources: Resources.new(), security: .None,
     }
     d.read_sections([first])
-    if !d.has_page_tree()? {
+    d.init_security(password)?
+    if !d.has_page_tree() {
         d.search()
-        if !d.has_page_tree()? { fail .NotPdf }
+        d.init_security(password)?
+        if !d.has_page_tree() { fail .NotPdf }
     }
     d.misplaced = false
     d.find_pages(limits.max_pages)
     if d.misplaced && !d.repaired {
         d.search()
-        if !d.has_page_tree()? { fail .NotPdf }
+        d.init_security(password)?
+        if !d.has_page_tree() { fail .NotPdf }
         d.find_pages(limits.max_pages)
     }
     if d.exceeded || d.pages.len() >= limits.max_pages { fail .TooLarge }
     d
 }
+
+/// Whether the opened document was encrypted.
+pub fn Document.is_encrypted(d: Document) -> bool { d.security.is_some() }
 
 /// What was unpacked of the file so far, to compare with `Limits.max_unpacked_bytes`.
 pub fn Document.unpacked_bytes(d: Document) -> u64 { d.limits.max_unpacked_bytes - d.unpack_left }
@@ -58,9 +70,8 @@ fn Document.count_operator(mut d: Document) -> bool {
     false
 }
 
-fn Document.has_page_tree(mut d: Document) -> bool fails { Error } {
+fn Document.has_page_tree(mut d: Document) -> bool {
     let trailer = d.trailer.clone()
-    if d.dict(trailer, "Encrypt").is_some() { fail .Encrypted }
     let .Some(root) = d.dict(trailer, "Root") else { return false }
     d.dict(root, "Pages").is_some()
 }

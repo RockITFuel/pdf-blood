@@ -1,0 +1,262 @@
+/// Shared top-down page coordinates, font style detection, and word extraction
+/// for table finding, Markdown rendering, and page inspection.
+namespace pdf.read
+
+/// A rectangle in top-down display coordinates (points): `(x0, y0)` is top-left, `(x1, y1)` bottom-right.
+@derive(Copy, Eq, Show)
+pub struct Box {
+    pub x0: f64
+    pub y0: f64
+    pub x1: f64
+    pub y1: f64
+}
+
+fn Box.width(b: Box) -> f64 { b.x1 - b.x0 }
+
+fn Box.height(b: Box) -> f64 { b.y1 - b.y0 }
+
+fn Box.area(b: Box) -> f64 { std.f64.max(0.0, b.x1 - b.x0) * std.f64.max(0.0, b.y1 - b.y0) }
+
+fn Box.union(a: Box, b: Box) -> Box {
+    Box { x0: std.f64.min(a.x0, b.x0), y0: std.f64.min(a.y0, b.y0), x1: std.f64.max(a.x1, b.x1), y1: std.f64.max(a.y1, b.y1) }
+}
+
+fn Box.contains_point(b: Box, x: f64, y: f64) -> bool { x >= b.x0 && x <= b.x1 && y >= b.y0 && y <= b.y1 }
+
+fn Box.overlaps(a: Box, b: Box) -> bool {
+    let w = std.f64.min(a.x1, b.x1) - std.f64.max(a.x0, b.x0)
+    let h = std.f64.min(a.y1, b.y1) - std.f64.max(a.y0, b.y0)
+    w >= 0.0 && h >= 0.0 && w + h > 0.0
+}
+
+fn Box.clip(a: Box, bounds: Box) -> Option<Box> {
+    let out = Box {
+        x0: std.f64.max(a.x0, bounds.x0),
+        y0: std.f64.max(a.y0, bounds.y0),
+        x1: std.f64.min(a.x1, bounds.x1),
+        y1: std.f64.min(a.y1, bounds.y1),
+    }
+    if out.x1 > out.x0 && out.y1 > out.y0 { .Some(out) } else { .None }
+}
+
+fn order_f64(a: f64, b: f64) -> std.Ordering {
+    if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal }
+}
+
+/// Converts PDF user-space points (bottom-up) to display coordinates (top-down, rotation applied).
+@derive(Copy)
+struct PageFrame {
+    view: [f64; 4]
+    rotate: u32
+    width: f64
+    height: f64
+}
+
+fn PageFrame.of(page: Page) -> PageFrame {
+    PageFrame { view: page.view, rotate: page.rotate, width: page.width(), height: page.height() }
+}
+
+fn PageFrame.box(f: PageFrame) -> Box { Box { x0: 0.0, y0: 0.0, x1: f.width, y1: f.height } }
+
+fn PageFrame.point(f: PageFrame, px: f64, py: f64) -> (f64, f64) {
+    let vx0 = f.view[0]
+    let vy0 = f.view[1]
+    let vx1 = f.view[2]
+    let vy1 = f.view[3]
+    match f.rotate {
+        90 => (py - vy0, px - vx0),
+        180 => (vx1 - px, py - vy0),
+        270 => (vy1 - py, vx1 - px),
+        _ => (px - vx0, vy1 - py),
+    }
+}
+
+fn PageFrame.quad_box(f: PageFrame, a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> Box {
+    let p0 = f.point(a.0, a.1)
+    let p1 = f.point(b.0, b.1)
+    let p2 = f.point(c.0, c.1)
+    let p3 = f.point(d.0, d.1)
+    Box {
+        x0: std.f64.min(std.f64.min(p0.0, p1.0), std.f64.min(p2.0, p3.0)),
+        y0: std.f64.min(std.f64.min(p0.1, p1.1), std.f64.min(p2.1, p3.1)),
+        x1: std.f64.max(std.f64.max(p0.0, p1.0), std.f64.max(p2.0, p3.0)),
+        y1: std.f64.max(std.f64.max(p0.1, p1.1), std.f64.max(p2.1, p3.1)),
+    }
+}
+
+fn apply_matrix(m: [f64; 6], x: f64, y: f64) -> (f64, f64) {
+    (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
+}
+
+@derive(Copy)
+struct FontStyle { bold: bool, italic: bool, mono: bool }
+
+/// Infers bold, italic, and monospace traits from a font's name and descriptor flags.
+fn Document.font_style(mut d: Document, font: u32) -> FontStyle {
+    if font.to_u64() >= d.resources.fonts.len() { return FontStyle { bold: false, italic: false, mono: false } }
+    let name = d.resources.fonts[font.to_u64()].name.clone()
+    let lower = std.text.lower(name)
+    let bold = lower.contains("bold") || lower.contains("heavy") || lower.contains("black") || lower.contains("semibold")
+        || lower.contains("demi") || lower.contains("-medi") || lower.contains("-bd") || lower.contains("-sb")
+        || name.contains("CMBX") || name.contains("CMSSBX") || name.contains("SFBX") || name.contains("SFSX") || name.contains("LMBX")
+    let italic = lower.contains("italic") || lower.contains("oblique") || name.contains("-Ital")
+        || name.contains("CMTI") || name.contains("SFTI") || name.contains("CMSL")
+    let mono = lower.contains("mono") || lower.contains("courier") || lower.contains("consolas") || lower.contains("menlo")
+        || lower.contains("fixed") || lower.contains("typewriter") || name.contains("CMTT") || name.contains("SFTT")
+    let dict = d.resources.fonts[font.to_u64()].dict.clone()
+    let inner = if d.name(dict, "Subtype") == Option<str>.Some("Type0") { d.descendant(dict) ?? dict } else { dict }
+    if d.dict(inner, "FontDescriptor") is .Some(desc) {
+        let flags = d.whole(desc, "Flags") ?? 0
+        if flags & 1 != 0 { mono = true }
+        if flags & 64 != 0 { italic = true }
+        if flags & 262_144 != 0 { bold = true }
+        if d.number(desc, "FontWeight") is .Some(w) { if w >= 600.0 { bold = true } }
+    }
+    FontStyle { bold, italic, mono }
+}
+
+/// A positioned word on a page in top-down display coordinates.
+struct PageWord {
+    text: str
+    box: Box
+    size: f64
+    font: u32
+    bold: bool
+    italic: bool
+    mono: bool
+    vertical: bool
+    order: u64
+}
+
+priv fn is_ws_byte(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' }
+
+/// Bounding box of a single `TextItem` in top-down display coordinates, plus whether it runs vertically.
+fn text_item_box(frame: PageFrame, item: TextItem) -> (Box, bool) {
+    let m = item.transform
+    let tx = m[4]
+    let ty = m[5]
+    let ax = m[0]
+    let ay = m[1]
+    let cx = m[2]
+    let cy = m[3]
+    let a_len = ax.hypot(ay)
+    let c_len = cx.hypot(cy)
+    let size = if item.height > 0.0 { item.height } else if c_len > 0.0 { c_len } else if a_len > 0.0 { a_len } else { 10.0 }
+    let w = if item.width > 0.0 { item.width } else { size * 0.5 }
+    // Direction unit vectors along baseline and ascent.
+    let (ux, uy): (f64, f64) = if a_len > 0.0001 { (ax / a_len, ay / a_len) } else { (1.0, 0.0) }
+    let (vx, vy): (f64, f64) = if c_len > 0.0001 { (cx / c_len, cy / c_len) } else { (-uy, ux) }
+    let desc = size * 0.2
+    let asc = size * 0.85
+    let p0 = (tx - vx * desc, ty - vy * desc)
+    let p1 = (tx + ux * w - vx * desc, ty + uy * w - vy * desc)
+    let p2 = (tx + ux * w + vx * asc, ty + uy * w + vy * asc)
+    let p3 = (tx + vx * asc, ty + vy * asc)
+    let box = frame.quad_box(p0, p1, p2, p3)
+    // Determine if the text runs mostly vertically in display coordinates.
+    let d0 = frame.point(tx, ty)
+    let d1 = frame.point(tx + ux * w, ty + uy * w)
+    let vertical = (d1.1 - d0.1).abs() > (d1.0 - d0.0).abs() * 1.5 && w > size * 0.5
+    (box, vertical)
+}
+
+/// Splits `TextItem`s into positioned `PageWord`s in display coordinates.
+fn Document.page_words(mut d: Document, page: u64, items: [TextItem]) -> Vec<PageWord> {
+    let frame = PageFrame.of(d.pages[page])
+    let styles: Map<u32, FontStyle> = Map.new<u32, FontStyle>()
+    let out: Vec<PageWord> = []
+    let order: u64 = 0
+    for item in items {
+        if item.text.is_empty() { continue }
+        let style = if styles.get_view(item.font) is .Some(known) {
+            known.to_owned()
+        } else {
+            let computed = d.font_style(item.font)
+            styles.insert(item.font, computed)
+            computed
+        }
+        let (ibox, vertical) = text_item_box(frame, item)
+        let size = if item.height > 0.0 { item.height } else {
+            let h = item.transform[2].hypot(item.transform[3])
+            if h > 0.0 { h } else { item.transform[0].hypot(item.transform[1]) }
+        }
+        let bytes = std.bytes.of_str(item.text)
+        let total = bytes.len()
+        if total == 0 { continue }
+        let at: u64 = 0
+        while at < total {
+            while at < total && is_ws_byte(bytes[at]) { at += 1 }
+            if at >= total { break }
+            let start = at
+            while at < total && !is_ws_byte(bytes[at]) { at += 1 }
+            let slice = std.text.from_utf8_lossy(bytes[start..at])
+            let f0 = start.to_f64() / total.to_f64()
+            let f1 = at.to_f64() / total.to_f64()
+            let wbox = if vertical {
+                Box { x0: ibox.x0, y0: ibox.y0 + ibox.height() * f0, x1: ibox.x1, y1: ibox.y0 + ibox.height() * f1 }
+            } else {
+                Box { x0: ibox.x0 + ibox.width() * f0, y0: ibox.y0, x1: ibox.x0 + ibox.width() * f1, y1: ibox.y1 }
+            }
+            out.push(PageWord {
+                text: slice,
+                box: wbox,
+                size,
+                font: item.font,
+                bold: style.bold,
+                italic: style.italic,
+                mono: style.mono,
+                vertical,
+                order,
+            })
+            order += 1
+        }
+    }
+    out
+}
+
+/// Joins a slice of words into lines sorted top-to-bottom, left-to-right within each line.
+fn join_words_text(words: [PageWord]) -> str {
+    if words.is_empty() { return "" }
+    let idx: Vec<u64> = [i for i in 0..words.len()]
+    idx.sort_by { a, b =>
+        let wa = words[a]
+        let wb = words[b]
+        let ya = (wa.box.y0 + wa.box.y1) * 0.5
+        let yb = (wb.box.y0 + wb.box.y1) * 0.5
+        let tol = std.f64.max(std.f64.min(wa.size, wb.size) * 0.45, 2.0)
+        if (ya - yb).abs() > tol { order_f64(ya, yb) } else { order_f64(wa.box.x0, wb.box.x0) }
+    }
+    let lines: Vec<Vec<u64>> = []
+    let line_y: Vec<f64> = []
+    let line_h: Vec<f64> = []
+    for k in idx {
+        let w = words[k]
+        let cy = (w.box.y0 + w.box.y1) * 0.5
+        let h = std.f64.max(w.size, w.box.height())
+        let placed = for li in 0..lines.len() {
+            let tol = std.f64.max(std.f64.min(line_h[li], h) * 0.45, 2.0)
+            if (cy - line_y[li]).abs() <= tol {
+                lines[li].push(k)
+                break true
+            }
+        } else { false }
+        if !placed {
+            lines.push([k])
+            line_y.push(cy)
+            line_h.push(h)
+        }
+    }
+    let line_order: Vec<u64> = [i for i in 0..lines.len()]
+    line_order.sort_by { a, b => order_f64(line_y[a], line_y[b]) }
+    let out = std.bytes.Bytes.new()
+    for pos in 0..line_order.len() {
+        if pos > 0 { out.push_byte('\n') }
+        let row = lines[line_order[pos]].clone()
+        row.sort_by { a, b => order_f64(words[a].box.x0, words[b].box.x0) }
+        for j in 0..row.len() {
+            if j > 0 { out.push_byte(' ') }
+            out.push_str(words[row[j]].text)
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}

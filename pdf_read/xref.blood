@@ -42,6 +42,7 @@ pub struct Document {
     pub repaired: bool
     pub pages: Vec<Page>
     priv resources: Resources
+    priv security: Option<Security>
 }
 
 /// The first section that names an object wins, because the newest comes first. Numbers that a file of this size cannot
