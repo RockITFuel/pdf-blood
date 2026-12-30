@@ -17,7 +17,7 @@ fn CMap.identity(vertical: bool) -> CMap { CMap { identity: true, vertical, size
 
 fn CMap.glyph(m: CMap, code: u32) -> u32 {
     if m.identity { return code }
-    if m.glyphs.get_view(code) is .Some(glyph) { glyph.to_owned() } else { code }
+    if m.glyphs.get_view(code) is .Some(glyph) { glyph } else { code }
 }
 
 /// The code at `at` and how many bytes it takes.
