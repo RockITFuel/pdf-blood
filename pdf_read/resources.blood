@@ -63,7 +63,7 @@ fn Document.add_scope(mut d: Document, move dict: pdf.object.Dict) -> u32 {
 }
 
 fn Document.page_scope(mut d: Document, page: u64) -> u32 {
-    if d.resources.scope_of_page.get_view(page) is .Some(known) { return known.to_owned() }
+    if d.resources.scope_of_page.get_view(page) is .Some(known) { return known }
     let scope = d.add_scope(d.pages[page].resources.clone())
     d.resources.scope_of_page.insert(page, scope)
     scope
@@ -78,7 +78,7 @@ fn Document.named(mut d: Document, scope: u32, kind: str, name: str) -> pdf.obje
 }
 
 fn Document.space_named(mut d: Document, scope: u32, name: str) -> u32 {
-    if d.resources.scopes[scope.to_u64()].spaces.get_view(name) is .Some(known) { return known.to_owned() }
+    if d.resources.scopes[scope.to_u64()].spaces.get_view(name) is .Some(known) { return known }
     let space = d.space(pdf.object.Object.name(name), scope)
     d.resources.scopes[scope.to_u64()].spaces.insert(name.clone(), space)
     space
@@ -135,7 +135,7 @@ fn Document.object_named(mut d: Document, scope: u32, name: str) -> Drawn {
 }
 
 fn Document.form(mut d: Document, number: u32, span: Span) -> u32 {
-    if d.resources.form_of_object.get_view(number) is .Some(known) { return known.to_owned() }
+    if d.resources.form_of_object.get_view(number) is .Some(known) { return known }
     let scope: Option<u32> = if d.dict(span.dict, "Resources") is .Some(own) { .Some(d.add_scope(own.clone())) } else { .None }
     let layers: Option<Vec<u32>> = if span.dict.get_view("OC") is .Some(value) { .Some(d.layers_of(value)) } else { .None }
     let matrix: Option<[f64; 6]> = if d.numbers(span.dict, "Matrix", 6) is .Some(m) { .Some([m[0], m[1], m[2], m[3], m[4], m[5]]) } else { .None }

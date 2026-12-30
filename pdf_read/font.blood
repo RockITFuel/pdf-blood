@@ -35,12 +35,12 @@ fn Font.new() -> Font {
 
 /// The place of the glyph of a code in `glyphs`.
 fn Font.glyph(mut f: Font, code: u32) -> u64 {
-    if f.glyph_of.get_view(code) is .Some(known) { return known.to_owned() }
+    if f.glyph_of.get_view(code) is .Some(known) { return known }
     let place = if f.cmap is .Some(map) { map.glyph(code) } else { code }
     let width = f.default_width
-    if f.widths.get_view(place) is .Some(own) { width = own.to_owned() }
+    if f.widths.get_view(place) is .Some(own) { width = own }
     let vertical_width = f.default_vertical_width
-    if f.vertical_widths.get_view(place) is .Some(own) { vertical_width = own.to_owned() }
+    if f.vertical_widths.get_view(place) is .Some(own) { vertical_width = own }
     let text = ""
     if f.meaning.texts.get_view(code) is .Some(found) { text = found.to_owned() }
     if text.is_empty() {
@@ -58,7 +58,7 @@ fn Font.glyph(mut f: Font, code: u32) -> u64 {
 
 /// Of a space, or else of a minus, a one or an i.
 priv fn Font.space_width(f: Font) -> f64 {
-    for code in [32u32, 0x2212, '1', 'i', 'I'] { if f.widths.get_view(code) is .Some(width) { if width.to_owned() != 0.0 { return width.to_owned() } } }
+    for code in [32u32, 0x2212, '1', 'i', 'I'] { if f.widths.get_view(code) is .Some(width) { if width != 0.0 { return width } } }
     f.default_width
 }
 

@@ -67,7 +67,7 @@ fn Document.object(mut d: Document, number: u32) -> pdf.object.Object {
             d.load_pack(stream)
             let .Some(pack) = d.packs.get_view(stream) else { return .Null }
             let .Some(start) = pack.starts.get_view(number) else { return .Null }
-            let at = start.to_owned()
+            let at = start
             parse_object(pack.data, mut at) ?? .Null
         },
     }

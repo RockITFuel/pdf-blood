@@ -20,7 +20,7 @@ fn builtin_fonts() -> Vec<FontEntry> {
 pub fn Document.font_name(d: Document, font: u32) -> str { d.resources.fonts[font.to_u64()].name.clone() }
 
 fn Document.font_named(mut d: Document, scope: u32, name: str) -> u32 {
-    if d.resources.scopes[scope.to_u64()].fonts.get_view(name) is .Some(known) { return known.to_owned() }
+    if d.resources.scopes[scope.to_u64()].fonts.get_view(name) is .Some(known) { return known }
     let raw = d.named(scope, "Font", name)
     let font = d.font_of(raw, scope, name)
     d.resources.scopes[scope.to_u64()].fonts.insert(name.clone(), font)
@@ -28,7 +28,7 @@ fn Document.font_named(mut d: Document, scope: u32, name: str) -> u32 {
 }
 
 fn Document.font_of(mut d: Document, raw: pdf.object.Object, scope: u32, name: str) -> u32 {
-    if raw is .Ref { number, .. } { if d.resources.font_of_object.get_view(number) is .Some(known) { return known.to_owned() } }
+    if raw is .Ref { number, .. } { if d.resources.font_of_object.get_view(number) is .Some(known) { return known } }
     let .Dictionary(dict) = d.resolve(raw) else { return FALLBACK_FONT }
     let font = d.add_font(dict, raw, scope, name)
     if raw is .Ref { number, .. } { d.resources.font_of_object.insert(number, font) }
@@ -45,7 +45,7 @@ priv fn Document.add_font(mut d: Document, dict: pdf.object.Dict, raw: pdf.objec
     }
     let key = d.font_key(dict, inner, kind == "Type0")
     if key.is_empty() { key = std.bytes.of_str("$scope/$name/$raw") }
-    if d.resources.font_of_key.get_view(key) is .Some(known) { return known.to_owned() }
+    if d.resources.font_of_key.get_view(key) is .Some(known) { return known }
     let font = d.resources.fonts.len().to_u32()
     let shown = d.shown_name(inner, kind)
     d.resources.fonts.push(FontEntry { dict: dict.clone(), name: shown, font: Font.broken(), loaded: false })
