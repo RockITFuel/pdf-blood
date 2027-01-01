@@ -3,7 +3,7 @@ namespace pdf.read
 
 fn Document.scan_object(mut d: Document, mut s: Scan, scope: u32, name: str, state: State, depth: u64) {
     match d.object_named(scope, name) {
-        .Nothing => {},
+        .Gone | .Nothing => {},
         .Form(form) => d.scan_form(mut s, form, scope, state, depth),
         .Pixel { object, solid, masked } => {
             // The picture gets a name, announced as a font is; one that is all paint needs none.

@@ -96,7 +96,8 @@ pub fn Document.inspect(mut d: Document, page: u64) -> PageInspection fails { Er
 
     let areas: Vec<OcrArea> = []
     if wording.undecoded is .Some(ubox) { add_ocr_area(mut areas, .Undecodable, ubox) }
-    if status.content == .Missing || (status.content == .Cut && wording.readable == 0) { add_ocr_area(mut areas, .Undecodable, page_box) }
+    // OCR sees no more than a reader does: a page that lost its end looks that way too.
+    if status.content != .Whole && wording.readable == 0 { add_ocr_area(mut areas, .Undecodable, page_box) }
     d.check_annotation_text(page, frame, mut areas)
 
     let drawn_box = detect_drawn_text(frame, drawing, items, wording.readable)

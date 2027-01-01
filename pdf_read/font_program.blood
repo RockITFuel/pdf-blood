@@ -248,3 +248,58 @@ priv fn unicode_table(data: [u8]) -> Option<u64> {
     }
     .None
 }
+
+/// Whether a TrueType font has something to draw for a code. When it does not show what its glyphs look like, having one is enough.
+fn draws(data: [u8], code: u32) -> bool {
+    let glyph = glyph_of_code(data, code).to_u64()
+    if glyph == 0 { return false }
+    let .Some(head) = table_at(data, b"head") else { return true }
+    let .Some(places) = table_at(data, b"loca") else { return true }
+    if u16_at(data, head + 50) == 0 { u16_at(data, places + glyph * 2) != u16_at(data, places + glyph * 2 + 2) } else { u32_at(data, places + glyph * 4) != u32_at(data, places + glyph * 4 + 4) }
+}
+
+priv fn table_at(data: [u8], tag: [u8]) -> Option<u64> {
+    if data.len() < 12 { return .None }
+    for i in 0..big_endian(data, 4, 2) {
+        let entry = 12 + i * 16
+        if entry + 16 > data.len() { return .None }
+        if starts_at(data, entry, tag) { return .Some(big_endian(data, entry + 8, 4)) }
+    }
+    .None
+}
+
+/// In any of the tables of a font, also the ones that are not for Unicode: a symbol font counts its codes from U+F000.
+priv fn glyph_of_code(data: [u8], code: u32) -> u32 {
+    let .Some(at) = table_at(data, b"cmap") else { return code }
+    for k in 0..std.num.min(u16_at(data, at + 2), 64).to_u64() {
+        let table = at + u32_at(data, at + 4 + k * 8 + 4)
+        for own in [code, 0xf000 + code] {
+            let glyph: u32 = match u16_at(data, table) {
+                0 => if own < 256 && table + 6 + own.to_u64() < data.len() { data[table + 6 + own.to_u64()].to_u32() } else { 0 },
+                4 => glyph_in_runs(data, table, own),
+                6 => {
+                    let first = u16_at(data, table + 6)
+                    if own >= first && own - first < u16_at(data, table + 8) { u16_at(data, table + 10 + (own - first).to_u64() * 2) } else { 0 }
+                },
+                _ => 0,
+            }
+            if glyph != 0 { return glyph }
+        }
+    }
+    0
+}
+
+priv fn glyph_in_runs(data: [u8], table: u64, code: u32) -> u32 {
+    let size = (u16_at(data, table + 6) / 2).to_u64()
+    let starts = table + 16 + size * 2
+    for i in 0..size {
+        if u16_at(data, table + 14 + i * 2) < code { continue }
+        let first = u16_at(data, starts + i * 2)
+        if first > code { return 0 }
+        let place = starts + (size * 2 + i) * 2
+        let offset = u16_at(data, place).to_u64()
+        let glyph = if offset == 0 { code } else { u16_at(data, place + offset + (code - first).to_u64() * 2) }
+        return if glyph == 0 { 0 } else { (glyph + u16_at(data, starts + (size + i) * 2)) & 0xffff }
+    }
+    0
+}

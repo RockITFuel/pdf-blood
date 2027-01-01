@@ -70,6 +70,8 @@ priv struct Reading {
     status: TextStatus
     /// Font and code of what was lost.
     lost: Set<u64>
+    /// The place of a font in `status.faults`.
+    faulty: Map<u32, u64>
 }
 
 fn times(m: [f64; 6], n: [f64; 6]) -> [f64; 6] {
@@ -90,7 +92,7 @@ pub fn Document.text(mut d: Document, page: u64) -> Vec<TextItem> fails { Error 
 pub fn Document.page_text(mut d: Document, page: u64) -> PageText fails { Error } {
     if page >= d.pages.len() { fail .NoSuchPage }
     let content = d.page_content(page)
-    let r = Reading { out: [], names: [], view: d.pages[page].view, status: TextStatus.new(), lost: Set.new<u64>() }
+    let r = Reading { out: [], names: [], view: d.pages[page].view, status: TextStatus.new(), lost: Set.new<u64>(), faulty: Map.new<u32, u64>() }
     if d.damaged { r.status.miss(.Missing) }
     let scope = d.page_scope(page)
     let start = TextState {
@@ -156,7 +158,7 @@ priv fn Document.read_text(mut d: Document, mut r: Reading, data: [u8], scope: u
                 p.rescale(t)
             },
             .ShowText | .NextLineShowText | .SpacedNextLineShowText => {
-                if t.font == NO_FONT { continue }
+                if t.font == NO_FONT { r.status.miss(.Cut); continue }
                 let operand = c.args[c.args.len() - 1]
                 if op == .SpacedNextLineShowText { t.word_spacing = c.args[0].value; t.char_spacing = c.args[1].value }
                 if op != .ShowText { t.new_line(0.0, -t.leading) }
@@ -166,16 +168,19 @@ priv fn Document.read_text(mut d: Document, mut r: Reading, data: [u8], scope: u
                 d.show(mut r, mut p, mut t, bytes, 0.0)
             },
             .ShowSpacedText => {
-                if t.font == NO_FONT { continue }
+                if t.font == NO_FONT { r.status.miss(.Cut); continue }
                 if c.args[0].kind != .Array { r.status.miss(.Cut); break }
                 d.show_spaced(mut r, mut p, mut t, data[c.args[0].from + 1..c.args[0].to])
             },
             .XObject => {
                 p.finish(mut r)
                 let .Some(name) = c.name(data, 0) else { continue }
-                let .Form(form) = d.object_named(scope, name) else { continue }
+                let drawn = d.object_named(scope, name)
+                if drawn is .Gone { r.status.miss(.Cut) }
+                let .Form(form) = drawn else { continue }
                 let i = form.to_u64()
-                if d.resources.forms[i].open || depth >= MAX_FORMS { continue }
+                if d.resources.forms[i].open { continue }
+                if depth >= MAX_FORMS { r.status.miss(.Cut); continue }
                 if d.resources.forms[i].damaged { r.status.miss(.Missing) }
                 let inner = t.clone()
                 if d.resources.forms[i].matrix is .Some(matrix) { inner.ctm = times(t.ctm, matrix) }
@@ -282,9 +287,9 @@ priv fn Document.show(mut d: Document, mut r: Reading, mut p: Piece, mut t: Text
         p.text.push(d.resources.fonts[f].font.glyphs[g].text)
         r.status.glyphs += 1
         match d.resources.fonts[f].font.glyphs[g].source {
-            .Known => {},
+            .Known => if t.font == FALLBACK_FONT { r.status.guessed += 1 },
             .Guessed => r.status.guessed += 1,
-            .Lost => r.status.add_lost(t.font, d.resources.fonts[f].font.fault, r.lost.insert((t.font.to_u64() << 32) | code.to_u64())),
+            .Lost => r.status.add_lost(mut r.faulty, t.font, d.resources.fonts[f].font.fault, r.lost.insert((t.font.to_u64() << 32) | code.to_u64())),
         }
         p.parts += 1
         if spacing != 0.0 { t.advance(vertical, spacing) }

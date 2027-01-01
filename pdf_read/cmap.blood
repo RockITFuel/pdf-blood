@@ -2,7 +2,7 @@
 namespace pdf.read
 
 /// `sizes` says how many bytes a code takes: the first size whose ranges hold it. `named` is a CMap that the file names and does not
-/// hold; `glyphs` are what the file adds to it.
+/// hold; `glyphs` are what the file adds to it, and to an `identity`.
 struct CMap { identity: bool, vertical: bool, sizes: [Vec<(u32, u32)>; 4], glyphs: Map<u32, u32>, named: Option<NamedMap> }
 
 /// What codes stand for as text. pdf.js calls a map without entries an identity: a code is then its own character.
@@ -19,9 +19,18 @@ fn CMap.identity(vertical: bool) -> CMap { CMap { identity: true, vertical, size
 fn CMap.of(named: NamedMap) -> CMap { CMap { identity: false, vertical: named.is_vertical(), sizes: named.sizes(), glyphs: Map.new<u32, u32>(), named: .Some(named) } }
 
 fn CMap.glyph(m: CMap, code: u32) -> u32 {
-    if m.identity { return code }
     if m.glyphs.get_view(code) is .Some(glyph) { return glyph }
-    if m.named is .Some(named) { named.cid(code) } else { code }
+    if m.identity { return code }
+    // A code that no range holds draws the glyph for what is missing.
+    if m.named is .Some(named) { named.cid(code) } else { 0 }
+}
+
+/// This map, with the codes that it leaves out as in `below`.
+fn CMap.on(move m: CMap, below: CMap) -> CMap {
+    let out = CMap { identity: below.identity, vertical: m.vertical, sizes: m.sizes, glyphs: m.glyphs, named: below.named }
+    for size in 0u64..4 { for range in below.sizes[size] { out.sizes[size].push(range) } }
+    for (code, glyph) in below.glyphs.entries() { if !out.glyphs.contains(code) { out.glyphs.insert(code, glyph) } }
+    out
 }
 
 /// The code at `at` and how many bytes it takes.
@@ -93,7 +102,7 @@ fn parse_cmap(data: [u8]) -> Option<CMap> {
             .Word { from, to } => match std.text.from_utf8_lossy(data[from..to]) {
                 "endcmap" => break,
                 "usecmap" => {
-                    if last.starts_with("Identity-") { if out.sizes[1].is_empty() { out.sizes[1].push((0, 0xffff)) } } else {
+                    if last.starts_with("Identity-") { out.identity = true; if out.sizes[1].is_empty() { out.sizes[1].push((0, 0xffff)) } } else {
                         let .Some(named) = NamedMap.of(last) else { return .None }
                         out.named = .Some(named)
                         out.sizes = named.sizes()

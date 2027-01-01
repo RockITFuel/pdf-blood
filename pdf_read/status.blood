@@ -26,7 +26,8 @@ pub struct FontFault {
 @derive(Copy, Eq, Show)
 pub enum ContentState {
     Whole
-    /// An operator was damaged: what the stream holds after it is not read.
+    /// An operator was damaged, and what the stream holds after it is not read; or one draws something that the file does not have, or
+    /// that lies too deep.
     Cut
     /// A stream is missing or could not be unpacked to its end.
     Missing
@@ -37,7 +38,7 @@ pub struct TextStatus {
     pub glyphs: u64
     /// Of those, the ones without a known meaning. Each is a U+FFFD in the text, so that the gap can be seen.
     pub lost: u64
-    /// Of those, the ones that only have their code for a meaning, or a private character. Mostly right, never certain.
+    /// Of those, the ones that only have their code for a meaning, or a private character, or a font that is not there. Mostly right, never certain.
     pub guessed: u64
     pub content: ContentState
     pub faults: Vec<FontFault>
@@ -51,11 +52,12 @@ fn TextStatus.new() -> TextStatus { TextStatus { glyphs: 0, lost: 0, guessed: 0,
 /// Nothing was lost.
 pub fn TextStatus.is_complete(s: TextStatus) -> bool { s.lost == 0 && s.content == .Whole }
 
-/// `is_new` for the first time the page draws this code of the font.
-fn TextStatus.add_lost(mut s: TextStatus, font: u32, reason: FontFaultReason, is_new: bool) {
+/// `is_new` for the first time the page draws this code of the font; `places` are the fonts in `faults`.
+fn TextStatus.add_lost(mut s: TextStatus, mut places: Map<u32, u64>, font: u32, reason: FontFaultReason, is_new: bool) {
     s.lost += 1
     let codes: u64 = if is_new { 1 } else { 0 }
-    for i in 0..s.faults.len() { if s.faults[i].font == font { s.faults[i].glyphs += 1; s.faults[i].codes += codes; return } }
+    if places.get_view(font) is .Some(i) { s.faults[i].glyphs += 1; s.faults[i].codes += codes; return }
+    places.insert(font, s.faults.len())
     s.faults.push(FontFault { font, reason, glyphs: 1, codes })
 }
 

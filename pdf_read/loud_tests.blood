@@ -171,3 +171,104 @@ test "a table with thousands of overlapping runs takes no time" {
     for _ in 0..count * 6 + 2 { out.push(0) }
     assert characters_of_glyphs(out).len() == 65_535 - 32 - 6_400
 }
+
+/// An embedded TrueType font with two bytes per code; `more` are objects from 9 on.
+priv fn drawn_file(codes: str, encoding: str, ordering: str, extra: str = "", more: [str] = []) -> Vec<u8> {
+    let objects: Vec<str> = [
+        "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Drawn /CIDSystemInfo << /Registry (Adobe) /Ordering ($ordering) /Supplement 0 >> /DW 600 /FontDescriptor 7 0 R >>",
+        "<< /Type /FontDescriptor /FontName /Drawn /Flags 4 /FontFile2 8 0 R >>",
+        "<< /Length ${LETTERS.len() + 1} /Filter /ASCIIHexDecode >>\nstream\n$LETTERS>\nendstream",
+    ]
+    for object in more { objects.push(object.clone()) }
+    font_file("BT /F1 10 Tf 20 50 Td <$codes> Tj ET", "<< /Type /Font /Subtype /Type0 /BaseFont /Drawn /Encoding $encoding /DescendantFonts [6 0 R] $extra >>", objects)
+}
+
+priv fn stream_of(data: str, extra: str = "") -> str { "<< /Length ${data.len()} $extra >>\nstream\n$data\nendstream" }
+
+test "codes of a CMap that is not known are not taken for glyph numbers" {
+    let d = open(drawn_file("002400250026", "/KSC-Johab-H", "Korea1"))?
+    assert all_text(mut d)? == "\u{fffd}\u{fffd}\u{fffd}"
+    assert d.page_text(0)?.status.faults[0].reason == .UnknownCMap
+    let map = "1 begincodespacerange <0000> <FFFF> endcodespacerange 1 beginbfchar <8861> <AC00> endbfchar"
+    let told = open(drawn_file("8861", "/KSC-Johab-H", "Korea1", "/ToUnicode 9 0 R", [stream_of(map)]))?
+    assert all_text(mut told)? == "가"
+    assert told.page_text(0)?.status.is_complete()
+}
+
+test "a code that an embedded CMap leaves out is lost" {
+    let map = "1 begincodespacerange <0000> <FFFF> endcodespacerange 1 begincidrange <0000> <00FF> 0 endcidrange"
+    let d = open(drawn_file("04670468", "9 0 R", "Japan1", "", [stream_of(map)]))?
+    assert d.page_text(0)?.status.lost == 2
+}
+
+test "a CMap builds on the one its dictionary names" {
+    let map = "1 begincodespacerange <2121> <7E7E> endcodespacerange"
+    let d = open(drawn_file("467C", "9 0 R", "Japan1", "", [stream_of(map, "/UseCMap /H")]))?
+    assert all_text(mut d)? == "日"
+    let unknown = open(drawn_file("467C", "9 0 R", "Japan1", "", [stream_of(map, "/UseCMap /No-Such-H")]))?
+    assert unknown.page_text(0)?.status.faults[0].reason == .UnknownCMap
+}
+
+test "a glyph at the code of a tab is not taken for a space" {
+    // Glyph 1 at code 9, and nothing at 13.
+    let font = "000100000001000000000000636D6170000000000000001C0000002400000001000300010000000C0006000C0000000900010001000000000000000000000000"
+    let d = open(font_file(
+        "BT /F1 10 Tf 20 50 Td (\\011\\015) Tj ET", "<< /Type /Font /Subtype /TrueType /BaseFont /Drawn /FirstChar 9 /Widths [500 0 0 0 500] /FontDescriptor 6 0 R >>",
+        ["<< /Type /FontDescriptor /FontName /Drawn /Flags 4 /FontFile2 7 0 R >>", stream_of("$font>", "/Filter /ASCIIHexDecode")],
+    ))?
+    assert d.page_text(0)?.status.lost == 1
+    assert d.inspect(0)?.kind == .Unreadable
+}
+
+test "what a page draws and the file does not have is missed" {
+    let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+    for content in ["/Gone Do", "BT 20 50 Td (text without a font) Tj ET"] {
+        let d = open(font_file(content, font))?
+        assert d.page_text(0)?.status.content == .Cut
+        assert d.inspect(0)?.kind == .Unreadable
+    }
+    // A font that is not there is read as Helvetica, and that is a guess.
+    let d = open(font_file("BT /F7 10 Tf 20 50 Td (Hello) Tj ET", font))?
+    assert d.page_text(0)?.status.guessed == 5
+}
+
+test "padding, a flush and an empty block are no damage" {
+    // "BT ET", flushed and not closed.
+    let whole: Vec<u8> = [0x78, 0x9c, 0x72, 0x0a, 0x51, 0x70, 0x0d, 0x01, 0, 0, 0, 0xff, 0xff]
+    let damaged = false
+    let _ = inflate(whole, 1000, mut damaged)
+    assert !damaged
+    let _ = inflate([0x0a], 1000, mut damaged)
+    assert !damaged
+    let _ = inflate(whole[0..6], 1000, mut damaged)
+    assert damaged
+}
+
+test "a cut off ASCII85 stream, LZW stream or predictor is damage" {
+    let damaged = false
+    assert decode_ascii85(b"87cURD]i,\"Ebo80~>", mut damaged) == b"Hello World!"
+    assert !damaged
+    let _ = decode_ascii85(b"87cURD]i", mut damaged)
+    assert damaged
+    damaged = false
+    let _ = unpack_lzw([0x80, 0x0b, 0x60, 0x50, 0x22, 0x0c, 0x0c, 0x85, 0x01], 1, 1000, mut damaged)
+    assert !damaged
+    let _ = unpack_lzw([0x80, 0x0b, 0x60, 0x50], 1, 1000, mut damaged)
+    assert damaged
+    damaged = false
+    let _ = undo_png([9, 1, 2, 3], 3, 1, mut damaged)
+    assert damaged
+}
+
+test "a page without contents is empty, and one whose contents are gone is not" {
+    for (contents, kind) in [("null", PageKind.Empty), ("99 0 R", PageKind.Unreadable)] {
+        let d = open(file_of(["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 100] >>", "<< /Type /Page /Parent 2 0 R /Contents $contents >>"]))?
+        assert d.inspect(0)?.kind == kind
+    }
+}
+
+test "a ToUnicode that gives U+FFFD gives nothing" {
+    let map = "1 begincodespacerange <0000> <FFFF> endcodespacerange 2 beginbfchar <0001> <FFFDFFFD> <0002> <D83D0041> endbfchar"
+    let d = open(drawn_file("00010002", "/Identity-H", "Identity", "/ToUnicode 9 0 R", [stream_of(map)]))?
+    assert d.page_text(0)?.status.lost == 2
+}

@@ -10,9 +10,9 @@ priv const MAX_TRAILER: u64 = 64
 /// `None` for an image format, which holds no operators and no text. `damaged` is set when a part of the data could not be unpacked.
 priv fn apply_filter(name: str, input: [u8], parms: pdf.object.Dict, limit: u64, mut damaged: bool) -> Option<Vec<u8>> {
     match name {
-        "FlateDecode" | "Fl" => .Some(undo_predictor(inflate(input, limit, mut damaged), parms)),
-        "LZWDecode" | "LZW" => .Some(undo_predictor(unpack_lzw(input, parameter(parms, "EarlyChange", 1), limit), parms)),
-        "ASCII85Decode" | "A85" => .Some(decode_ascii85(input)),
+        "FlateDecode" | "Fl" => .Some(undo_predictor(inflate(input, limit, mut damaged), parms, mut damaged)),
+        "LZWDecode" | "LZW" => .Some(undo_predictor(unpack_lzw(input, parameter(parms, "EarlyChange", 1), limit, mut damaged), parms, mut damaged)),
+        "ASCII85Decode" | "A85" => .Some(decode_ascii85(input, mut damaged)),
         "ASCIIHexDecode" | "AHx" => {
             // It ends at its `>` as a hex string does, but has no `<`.
             let at: u64 = 0
@@ -33,16 +33,30 @@ priv fn parameter(parms: pdf.object.Dict, key: str, otherwise: u64) -> u64 {
     if whole < 0 || whole > 1_000_000 { otherwise } else { whole.to_u64() }
 }
 
+priv const CHECKSUM: u64 = 4
+
+priv fn is_padding(bytes: [u8]) -> bool {
+    for b in bytes { if b != 0 && !is_space(b) { return false } }
+    true
+}
+
+priv fn ends_flushed(input: [u8]) -> bool {
+    let end = input.len()
+    while end > 0 && (input[end - 1] == 10 || input[end - 1] == 13) { end -= 1 }
+    end > 6 && input[end - 4] == 0 && input[end - 3] == 0 && input[end - 2] == 255 && input[end - 1] == 255
+}
+
 /// The checksum at the end is not looked at: AutoCAD leaves it out.
 priv fn inflate(input: [u8], limit: u64, mut damaged: bool) -> Vec<u8> {
     let out: Vec<u8> = []
-    if input.len() < 2 { damaged = !input.is_empty(); return out }
+    if input.len() < 2 { damaged = !is_padding(input); return out }
     let header = input[0].to_u64() * 256 + input[1].to_u64()
     if input[0] & 15 != 8 || header % 31 != 0 || input[1] & 0x20 != 0 { damaged = true; return out }
     match inflate_prefix(input[2..], limit, mut out) {
-        .Some(.Complete { consumed, .. }) => { if consumed + MAX_TRAILER < input.len() - 2 { damaged = true }; return out },
+        .Some(.Complete { consumed, .. }) => { if consumed + MAX_TRAILER < input.len() - 2 && !is_padding(input[2 + consumed + CHECKSUM..]) { damaged = true }; return out },
         .Some(.PrefixReached { .. }) => return out,
-        .Some(.NeedInput { .. }) => { damaged = true; return out },
+        // Some writers flush their data and never close it: then it ends in an empty block, and all of it is there.
+        .Some(.NeedInput { .. }) => { damaged = !ends_flushed(input); return out },
         .None => damaged = true,
     }
     // Damaged: `std` then gives nothing back, but it does stop before the damage when it is asked for less. So the most it can
@@ -68,7 +82,7 @@ priv fn inflate_prefix(input: [u8], limit: u64, mut out: Vec<u8>) -> Option<std.
     (try std.compress.deflate.inflate_prefix_into(input, options, std.compress.deflate.WINDOW, mut out)).ok()
 }
 
-priv fn undo_predictor(move data: Vec<u8>, parms: pdf.object.Dict) -> Vec<u8> {
+priv fn undo_predictor(move data: Vec<u8>, parms: pdf.object.Dict, mut damaged: bool) -> Vec<u8> {
     let predictor = parameter(parms, "Predictor", 1)
     if predictor < 2 { return data }
     let colors = std.num.max(parameter(parms, "Colors", 1), 1)
@@ -80,11 +94,11 @@ priv fn undo_predictor(move data: Vec<u8>, parms: pdf.object.Dict) -> Vec<u8> {
         for i in 0..data.len() { if i % row >= pixel { data[i] = data[i].wrapping_add(data[i - pixel]) } }
         return data
     }
-    undo_png(data, row, pixel)
+    undo_png(data, row, pixel, mut damaged)
 }
 
 /// One byte before each row says how the row was made smaller.
-priv fn undo_png(data: [u8], row: u64, pixel: u64) -> Vec<u8> {
+priv fn undo_png(data: [u8], row: u64, pixel: u64, mut damaged: bool) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity(data.len())
     let at: u64 = 0
     while at + 1 < data.len() {
@@ -92,7 +106,7 @@ priv fn undo_png(data: [u8], row: u64, pixel: u64) -> Vec<u8> {
         let from = at + 1
         let count = std.num.min(row, data.len() - from)
         let line = out.len()
-        if kind > 4 { return out }
+        if kind > 4 { damaged = true; return out }
         for i in 0..count {
             let raw = data[from + i]
             let left = if i >= pixel { out[line + i - pixel] } else { 0 }
@@ -120,7 +134,7 @@ priv fn paeth(left: u8, up: u8, corner: u8) -> u8 {
 }
 
 /// Each code is the place of an earlier piece of the output, so a table of places is enough.
-priv fn unpack_lzw(input: [u8], early: u64, limit: u64) -> Vec<u8> {
+priv fn unpack_lzw(input: [u8], early: u64, limit: u64, mut damaged: bool) -> Vec<u8> {
     let out: Vec<u8> = []
     let from: Vec<u64> = []
     let size: Vec<u64> = []
@@ -149,8 +163,8 @@ priv fn unpack_lzw(input: [u8], early: u64, limit: u64) -> Vec<u8> {
             for i in 0..size[code - 258] { out.push(out[from[code - 258] + i]) }
         } else {
             // The piece that is being made just now: the previous one and its own first byte.
-            let .Some((place, count)) = previous else { return out }
-            if code - 258 != from.len() { return out }
+            let .Some((place, count)) = previous else { damaged = true; return out }
+            if code - 258 != from.len() { damaged = true; return out }
             for i in 0..count { out.push(out[place + i]) }
             out.push(out[place])
         }
@@ -165,16 +179,19 @@ priv fn unpack_lzw(input: [u8], early: u64, limit: u64) -> Vec<u8> {
         let next = from.len() + 258 + early
         width = if next >= 2048 { 12 } else if next >= 1024 { 11 } else if next >= 512 { 10 } else { 9 }
     }
+    // It did not come to its end mark.
+    damaged = !input.is_empty()
     out
 }
 
-priv fn decode_ascii85(input: [u8]) -> Vec<u8> {
+priv fn decode_ascii85(input: [u8], mut damaged: bool) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity(input.len() * 4 / 5 + 4)
     let value: u64 = 0
     let count: u64 = 0
+    let is_whole = false
     for b in input {
         if is_space(b) { continue }
-        if b == '~' { break }
+        if b == '~' { is_whole = true; break }
         if b == 'z' && count == 0 { for _ in 0..4 { out.push(0) }; continue }
         if b < '!' || b > 'u' { break }
         value = value * 85 + (b - '!').to_u64()
@@ -184,6 +201,7 @@ priv fn decode_ascii85(input: [u8]) -> Vec<u8> {
         value = 0
         count = 0
     }
+    if !is_whole && !input.is_empty() { damaged = true }
     if count > 1 {
         for _ in count..5 { value = value * 85 + 84 }
         for i in 0..count - 1 { out.push(((value >> (24 - i * 8)) & 255).to_u8()) }

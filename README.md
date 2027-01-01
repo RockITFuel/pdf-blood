@@ -86,7 +86,7 @@ if !page.status.is_complete() {
   - **Decryption:** Transparent Standard Security Handler decryption (ISO 32000-1 §7.6.3 / ISO 32000-2 §7.6.4, revisions 2–6: RC4-40/128, AES-128-CBC, AES-256-CBC) with automatic empty-password unlock and explicit user/owner password support via `open_with_password`.
   - **Text & drawings:** Positioned `TextItem` extraction and vector `Drawing` paths, strokes, fills, and layers.
   - **Chinese, Japanese and Korean:** the predefined CMaps of the PDF specification (`90ms-RKSJ-H`, `GBK-EUC-H`, `ETen-B5-H`, `KSCms-UHC-H`, `UniJIS-UTF16-H`, …, horizontal and vertical) and the characters of the collections Adobe-Japan1, GB1, CNS1 and Korea1. The font does not have to be in the file.
-  - **TeX and mathematics:** the glyph names of the TeX, AMS, `stmaryrd` and LaTeX symbol fonts and of Zapf Dingbats. Where a `ToUnicode` leaves out codes, the names or the `cmap` table of the embedded font fill the gaps.
+  - **TeX and mathematics:** the glyph names of the TeX, AMS, `stmaryrd` and LaTeX symbol fonts and of Zapf Dingbats. Where a `ToUnicode` leaves out codes, the glyph names fill the gaps, and for a composite font with an embedded TrueType program its `cmap` table.
   - **Nothing lost in silence:** a character without a known meaning is a U+FFFD in the text. `Document.page_text(page)` returns a `TextStatus` with how many characters were lost or guessed, which fonts lost them and why, and whether the content stream was read to its end.
   - **Structured tables:** `Document.tables(page, options)` supporting ruled grids, open-border grids, horizontal-rule/zebra-band tables, and aligned text columns (`TableStrategy`: `Auto`, `Lines`, `LinesStrict`, `Text`) with `Table.cell(row, col)` and `Table.to_markdown()`.
   - **Markdown rendering:** `Document.markdown_page(page)` and `Document.markdown()` combining headings, paragraphs, and extracted tables.
@@ -100,7 +100,7 @@ if !page.status.is_complete() {
 - `pdf.read` does not rasterize pages to pixels/bitmaps (it extracts structured text, positions, vector drawings, tables, Markdown, and OCR-gate inspection metadata).
 - Public-key PDF security handlers (PKCS#7 / certificate-based encryption) are not supported; `pdf.read` implements the Standard Security Handler (revisions 2–6).
 - The CMaps in UTF-8 and UTF-32, `KSC-Johab` and the collection Adobe-KR are not included. Their text is reported as lost (`FontFaultReason.UnknownCMap` or `NoUnicode`).
-- A compressed stream that is cut off or has a broken header is reported. One with changed bytes that still unpack is not: the checksum is not compared, because some writers leave it out.
+- A Flate, LZW or ASCII85 stream that is cut off is reported (`ContentState.Missing`). A cut off RunLength or ASCIIHex stream is not, and neither is a Flate stream with changed bytes that still unpack: the checksum is not compared, because some writers leave it out.
 - `pdf.write` targets Standard-14 fonts (no custom TrueType font embedding or image embedding yet).
 - JPEG2000 / JBIG2 image decoders are not included.
 
