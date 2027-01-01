@@ -33,7 +33,7 @@ pub fn open_with_password(move data: Vec<u8>, password: [u8], limits: Limits = L
     if start > 0 && start < std.num.min(data.len(), 1024) { data = data[start..].to_vec() }
     let first = last_startxref(data)
     let d = Document {
-        data: move data, places: [], packs: Map.new<u32, Pack>(), trailer: pdf.object.Dict.new(), limits, unpack_left: limits.max_unpacked_bytes, operators: 0, exceeded: false, open_packs: 0, functions: 0,
+        data: move data, places: [], packs: Map.new<u32, Pack>(), trailer: pdf.object.Dict.new(), limits, unpack_left: limits.max_unpacked_bytes, operators: 0, exceeded: false, damaged: false, open_packs: 0, functions: 0,
         misplaced: false, repaired: false, pages: [], resources: Resources.new(), security: .None,
     }
     d.read_sections([first])
@@ -120,12 +120,19 @@ fn Document.box_of(mut d: Document, dict: pdf.object.Dict, key: str) -> Option<[
     if found[2] > found[0] && found[3] > found[1] { .Some(found) } else { .None }
 }
 
-/// The operators of a page. Its parts are one text: an operator may begin in one and end in the next.
+/// The operators of a page. Its parts are one text: an operator may begin in one and end in the next. `damaged` says afterwards
+/// whether a part is missing.
 fn Document.page_content(mut d: Document, page: u64) -> Vec<u8> {
+    d.damaged = false
     let dict = d.pages[page].dict.clone()
     let .Some(contents) = dict.get_view("Contents") else { return [] }
     if contents is .Ref { number, .. } { if d.stream_bytes(number) is .Some(bytes) { return bytes.clone() } }
-    let .Array(parts) = d.resolve(contents) else { return [] }
+    let found = d.resolve(contents)
+    let .Array(parts) = found else {
+        // Null says that there is nothing. An object that is gone or cannot be read looks the same, and is not.
+        d.damaged = found != .Null || (match contents { .Ref { number, .. } => !d.says_null(number), _ => false })
+        return []
+    }
     let out: Vec<u8> = []
     for part in parts {
         let .Ref { number, .. } = part else { continue }
@@ -134,7 +141,7 @@ fn Document.page_content(mut d: Document, page: u64) -> Vec<u8> {
             if bytes.len() > d.limits.max_unpacked_bytes - std.num.min(out.len(), d.limits.max_unpacked_bytes) { d.exceeded = true; return [] }
             out.append_copy(bytes)
             out.push('\n')
-        }
+        } else { d.damaged = true }
     }
     out
 }

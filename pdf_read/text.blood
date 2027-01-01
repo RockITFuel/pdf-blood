@@ -63,7 +63,16 @@ priv const SPACE: f64 = 0.102
 priv const WIDE_GAP: f64 = 0.6
 priv const BACKWARD: f64 = -0.2
 
-priv struct Reading { out: Vec<TextItem>, names: Vec<str>, view: [f64; 4] }
+priv struct Reading {
+    out: Vec<TextItem>
+    names: Vec<str>
+    view: [f64; 4]
+    status: TextStatus
+    /// Font and code of what was lost.
+    lost: Set<u64>
+    /// The place of a font in `status.faults`.
+    faulty: Map<u32, u64>
+}
 
 fn times(m: [f64; 6], n: [f64; 6]) -> [f64; 6] {
     [
@@ -72,12 +81,20 @@ fn times(m: [f64; 6], n: [f64; 6]) -> [f64; 6] {
     ]
 }
 
-/// The text of page `page`, counted from 0, in the order the page draws it.
+/// The text of page `page`, counted from 0, in the order the page draws it. A character that cannot be read is a U+FFFD:
+/// `page_text` says how many there are and why.
 pub fn Document.text(mut d: Document, page: u64) -> Vec<TextItem> fails { Error } {
+    let PageText { items, .. } = d.page_text(page)?
+    items
+}
+
+/// The text of page `page`, counted from 0, and whether all of it could be read.
+pub fn Document.page_text(mut d: Document, page: u64) -> PageText fails { Error } {
     if page >= d.pages.len() { fail .NoSuchPage }
     let content = d.page_content(page)
+    let r = Reading { out: [], names: [], view: d.pages[page].view, status: TextStatus.new(), lost: Set.new<u64>(), faulty: Map.new<u32, u64>() }
+    if d.damaged { r.status.miss(.Missing) }
     let scope = d.page_scope(page)
-    let r = Reading { out: [], names: [], view: d.pages[page].view }
     let start = TextState {
         ctm: IDENTITY, text: IDENTITY, line: IDENTITY, font: NO_FONT, named: NO_FONT, size: 0.0, char_spacing: 0.0, word_spacing: 0.0,
         leading: 0.0, stretch: 1.0, rise: 0.0,
@@ -85,8 +102,8 @@ pub fn Document.text(mut d: Document, page: u64) -> Vec<TextItem> fails { Error 
     d.operators = 0
     d.read_text(mut r, content, scope, start, 0)
     if d.exceeded { fail .TooLarge }
-    let Reading { out, .. } = move r
-    out
+    let Reading { out, status, .. } = move r
+    PageText { items: out, status }
 }
 
 priv fn Document.read_text(mut d: Document, mut r: Reading, data: [u8], scope: u32, start: TextState, depth: u64) {
@@ -98,7 +115,7 @@ priv fn Document.read_text(mut d: Document, mut r: Reading, data: [u8], scope: u
         advance: 0.0, size: 0.0, transform: IDENTITY, font: NO_FONT, space: [true, true], next: 0, last_font: start.font, last_named: start.named, last_size: start.size,
     }
     loop {
-        let op = c.next(data, d.resources.words) catch { BadSyntax {} => break }
+        let op = c.next(data, d.resources.words) catch { BadSyntax {} => { r.status.miss(.Cut); break } }
         if !d.count_operator() { break }
         match op {
             .End => break,
@@ -141,8 +158,8 @@ priv fn Document.read_text(mut d: Document, mut r: Reading, data: [u8], scope: u
                 p.rescale(t)
             },
             .ShowText | .NextLineShowText | .SpacedNextLineShowText => {
-                if t.font == NO_FONT { continue }
                 let operand = c.args[c.args.len() - 1]
+                if t.font == NO_FONT { if has_letters(data[operand.from..operand.to]) { r.status.miss(.Cut) }; continue }
                 if op == .SpacedNextLineShowText { t.word_spacing = c.args[0].value; t.char_spacing = c.args[1].value }
                 if op != .ShowText { t.new_line(0.0, -t.leading) }
                 if operand.kind != .Text && operand.kind != .Hex { continue }
@@ -151,16 +168,20 @@ priv fn Document.read_text(mut d: Document, mut r: Reading, data: [u8], scope: u
                 d.show(mut r, mut p, mut t, bytes, 0.0)
             },
             .ShowSpacedText => {
-                if t.font == NO_FONT { continue }
-                if c.args[0].kind != .Array { break }
+                if t.font == NO_FONT { if c.args[0].kind == .Array && has_letters(data[c.args[0].from + 1..c.args[0].to]) { r.status.miss(.Cut) }; continue }
+                if c.args[0].kind != .Array { r.status.miss(.Cut); break }
                 d.show_spaced(mut r, mut p, mut t, data[c.args[0].from + 1..c.args[0].to])
             },
             .XObject => {
                 p.finish(mut r)
                 let .Some(name) = c.name(data, 0) else { continue }
-                let .Form(form) = d.object_named(scope, name) else { continue }
+                let drawn = d.object_named(scope, name)
+                if drawn is .Gone { r.status.miss(.Cut) }
+                let .Form(form) = drawn else { continue }
                 let i = form.to_u64()
-                if d.resources.forms[i].open || depth >= MAX_FORMS { continue }
+                if d.resources.forms[i].open { continue }
+                if depth >= MAX_FORMS { r.status.miss(.Cut); continue }
+                if d.resources.forms[i].damaged { r.status.miss(.Missing) }
                 let inner = t.clone()
                 if d.resources.forms[i].matrix is .Some(matrix) { inner.ctm = times(t.ctm, matrix) }
                 d.resources.forms[i].open = true
@@ -177,6 +198,19 @@ priv fn Document.read_text(mut d: Document, mut r: Reading, data: [u8], scope: u
 }
 
 fn Content.six(c: Content) -> [f64; 6] { [c.args[0].value, c.args[1].value, c.args[2].value, c.args[3].value, c.args[4].value, c.args[5].value] }
+
+/// Whether the strings of an operand hold more than spaces.
+priv fn has_letters(operand: [u8]) -> bool {
+    let at: u64 = 0
+    while at < operand.len() {
+        match next_token(operand, mut at) catch { BadSyntax {} => return false } {
+            .Text(bytes) => for b in bytes { if b != 0 && !is_space(b) { return true } },
+            .End => return false,
+            _ => {},
+        }
+    }
+    false
+}
 
 /// A number for a name, the same for the same name.
 priv fn Reading.number_of(mut r: Reading, name: str) -> u32 {
@@ -228,7 +262,6 @@ priv fn Document.show(mut d: Document, mut r: Reading, mut p: Piece, mut t: Text
     let vertical = d.resources.fonts[f].font.vertical
     let base = if vertical { -t.char_spacing } else { t.char_spacing }
     if bytes.is_empty() { if base + extra != 0.0 { t.advance(vertical, base + extra) }; return }
-    if d.resources.fonts[f].font.broken { return }
     let scale = d.resources.fonts[f].font.scale * t.size
     let raised = d.resources.fonts[f].font.type3_height
     let two = d.resources.fonts[f].font.cmap.is_some()
@@ -239,7 +272,7 @@ priv fn Document.show(mut d: Document, mut r: Reading, mut p: Piece, mut t: Text
         if two { if d.resources.fonts[f].font.cmap is .Some(map) { let (found, count) = map.read(bytes, at); code = found; size = count } }
         let single_space = size == 1 && bytes[at] == 32
         at += size
-        let g = d.resources.fonts[f].font.glyph(code)
+        let g = d.glyph_of(f, code)
         let category = d.resources.fonts[f].font.glyphs[g].category
         if category == .Format { continue }
         let spacing = base + if at >= bytes.len() { extra } else { 0.0 }
@@ -265,6 +298,12 @@ priv fn Document.show(mut d: Document, mut r: Reading, mut p: Piece, mut t: Text
         // A space that is drawn as one is only written when a letter follows.
         if p.remember(d.resources.fonts[f].font.glyphs[g].text == " ") { p.text.push(" "); p.parts += 1 }
         p.text.push(d.resources.fonts[f].font.glyphs[g].text)
+        r.status.glyphs += 1
+        match d.resources.fonts[f].font.glyphs[g].source {
+            .Known => if t.font == FALLBACK_FONT { r.status.guessed += 1 },
+            .Guessed => r.status.guessed += 1,
+            .Lost => r.status.add_lost(mut r.faulty, t.font, d.resources.fonts[f].font.fault, r.lost.insert((t.font.to_u64() << 32) | code.to_u64())),
+        }
         p.parts += 1
         if spacing != 0.0 { t.advance(vertical, spacing) }
     }

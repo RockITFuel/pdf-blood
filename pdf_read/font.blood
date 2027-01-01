@@ -3,14 +3,20 @@
 namespace pdf.read
 
 struct Font {
-    /// It cannot be read, and its text is left out.
-    broken: bool
+    /// Why its codes have no meaning, for those that have none.
+    fault: FontFaultReason
     vertical: bool
     /// From glyph units to text units, along and across: 0.001 but for a font drawn by operators (Type3).
     scale: f64
     type3_height: Option<f64>
     cmap: Option<CMap>
     meaning: Meaning
+    /// Says what a glyph number is when `meaning` does not.
+    collection: Option<Collection>
+    /// The characters of glyphs by the font program, read when a code has no other meaning; `places` are the glyphs of CIDs in it.
+    is_searched: bool
+    characters: Map<u32, u32>
+    places: Vec<u8>
     widths: Map<u32, f64>
     default_width: f64
     vertical_widths: Map<u32, f64>
@@ -19,17 +25,34 @@ struct Font {
     empty: Vec<u32>
     glyphs: Vec<Glyph>
     glyph_of: Map<u32, u64>
+    /// The same for codes of one byte, counted from 1: nearly every letter of a page passes here. Empty until the first glyph.
+    quick: Vec<u64>
 }
 
-struct Glyph { text: str, category: Category, width: f64, vertical_width: f64 }
+/// Where the text of a glyph comes from.
+@derive(Copy, Eq, Show)
+enum Source {
+    /// The file, the names of the font or a character collection.
+    Known
+    /// Its code, taken for a character; or the file gives it a private character.
+    Guessed
+    /// Nowhere: the text is U+FFFD.
+    Lost
+}
 
-fn Font.broken() -> Font { Font { broken: true, ..Font.new() } }
+struct Glyph { text: str, source: Source, category: Category, width: f64, vertical_width: f64 }
+
+/// For a font of which the codes say nothing. A composite one has two bytes per code more often than not.
+fn Font.unreadable(fault: FontFaultReason, composite: bool) -> Font {
+    Font { fault, cmap: if composite { .Some(CMap.identity(false)) } else { .None }, default_width: if composite { 1000.0 } else { 500.0 }, ..Font.new() }
+}
 
 fn Font.new() -> Font {
     Font {
-        broken: false, vertical: false, scale: 0.001, type3_height: .None, cmap: .None, meaning: Meaning { texts: Map.new<u32, str>(), identity: .None },
+        fault: .NoUnicode, vertical: false, scale: 0.001, type3_height: .None, cmap: .None, meaning: Meaning { texts: Map.new<u32, str>(), identity: .None }, collection: .None,
+        is_searched: false, characters: Map.new<u32, u32>(), places: [],
         widths: Map.new<u32, f64>(), default_width: 0.0, vertical_widths: Map.new<u32, f64>(), default_vertical_width: -1000.0, empty: [],
-        glyphs: [], glyph_of: Map.new<u32, u64>(),
+        glyphs: [], glyph_of: Map.new<u32, u64>(), quick: [],
     }
 }
 
@@ -41,19 +64,101 @@ fn Font.glyph(mut f: Font, code: u32) -> u64 {
     if f.widths.get_view(place) is .Some(own) { width = own }
     let vertical_width = f.default_vertical_width
     if f.vertical_widths.get_view(place) is .Some(own) { vertical_width = own }
+    let source: Source = .Known
     let text = ""
-    if f.meaning.texts.get_view(code) is .Some(found) { text = found.to_owned() }
+    if f.meaning.texts.get_view(code) is .Some(found) { if !says_nothing(found) { text = found.to_owned() } }
     if text.is_empty() {
-        text = character(code & 0xffff)
         if f.empty.contains(code) {
             text = " "
             if width == 0.0 { width = f.space_width() }
+        } else {
+            let (found, from) = f.text_without_map(code, place)
+            text = found
+            source = from
         }
     }
+    if text.contains("\u{fffd}") { source = .Lost }
+    if source == .Known && is_private(text) { source = .Guessed }
     let at = f.glyphs.len()
-    f.glyphs.push(Glyph { category: category(text), text, width, vertical_width })
+    f.glyphs.push(Glyph { category: category(text), text, source, width, vertical_width })
     f.glyph_of.insert(code, at)
+    if code < 256 {
+        if f.quick.is_empty() { f.quick = Vec.filled(256, 0) }
+        f.quick[code] = at + 1
+    }
     at
+}
+
+/// For a code that the file gives no text.
+priv fn Font.text_without_map(f: Font, code: u32, cid: u32) -> (str, Source) {
+    // Without its CMap the codes of a font are no glyph numbers either.
+    if f.fault != .NoUnicode { return ("\u{fffd}", .Lost) }
+    if f.meaning.identity.is_some() { return (character(code & 0xffff), .Known) }
+    if f.cmap is .Some(map) {
+        if map.named is .Some(named) { if named.is_unicode() && code >= 32 { return (character(character_of(code)), .Known) } }
+        if f.collection is .Some(collection) {
+            let text = collection.text(cid)
+            if !text.is_empty() { return (text, .Known) }
+        }
+        if f.characters.get_view(f.place_of_cid(cid)) is .Some(own) { return (character(own), .Known) }
+        // A glyph number is no character.
+        return ("\u{fffd}", .Lost)
+    }
+    // Fonts with one byte per code mostly keep to ASCII, but a control character is never what was drawn.
+    if code < 32 || (code >= 127 && code < 160) { ("\u{fffd}", .Lost) } else { (character(code), .Guessed) }
+}
+
+/// Two bytes for each CID, or the CID itself without a list.
+priv fn Font.place_of_cid(f: Font, cid: u32) -> u32 {
+    if f.places.is_empty() { return cid }
+    let at = cid.to_u64() * 2
+    if at + 2 > f.places.len() { 0 } else { f.places[at].to_u32() * 256 + f.places[at + 1].to_u32() }
+}
+
+/// The place of the glyph of a code in `glyphs` of a font. Before a character counts as guessed or lost, the font program is asked.
+@inline
+fn Document.glyph_of(mut d: Document, font: u64, code: u32) -> u64 {
+    if code.to_u64() < d.resources.fonts[font].font.quick.len() {
+        let place = d.resources.fonts[font].font.quick[code]
+        if place != 0 { return place - 1 }
+    }
+    if d.resources.fonts[font].font.glyph_of.get_view(code) is .Some(known) { return known }
+    let g = d.resources.fonts[font].font.glyph(code)
+    if d.resources.fonts[font].font.glyphs[g].source == .Known || d.resources.fonts[font].font.is_searched { return g }
+    d.search_program(font)
+    let _ = d.resources.fonts[font].font.glyph_of.remove(code)
+    d.resources.fonts[font].font.glyph(code)
+}
+
+priv fn Document.search_program(mut d: Document, font: u64) {
+    d.resources.fonts[font].font.is_searched = true
+    let outer = d.resources.fonts[font].dict.clone()
+    let kind = d.name(outer, "Subtype") ?? ""
+    if kind != "Type0" {
+        if d.resources.fonts[font].font.meaning.identity.is_none() { d.resources.fonts[font].font.meaning = d.simple_font(outer, kind, true).meaning }
+        return
+    }
+    if d.resources.fonts[font].font.fault != .NoUnicode { return }
+    let .Some(dict) = d.descendant(outer) else { return }
+    let .Some(descriptor) = d.dict(dict, "FontDescriptor") else { return }
+    let .Some(program) = d.stream_under(descriptor, "FontFile2") else { return }
+    if dict.get_view("CIDToGIDMap") is .Some(.Ref { .. }) {
+        let places = d.stream_under(dict, "CIDToGIDMap") ?? []
+        if places.is_empty() { return }
+        d.resources.fonts[font].font.places = places
+    }
+    d.resources.fonts[font].font.characters = characters_of_glyphs(program)
+}
+
+/// Some writers give a code they do not know a zero or U+FFFD.
+priv fn says_nothing(text: str) -> bool {
+    for code in text.chars() { if code != 0 && code != 0xfffd { return false } }
+    true
+}
+
+priv fn is_private(text: str) -> bool {
+    for c in text.chars() { if c >= 0xe000 && c <= 0xf8ff { return true } }
+    false
 }
 
 /// Of a space, or else of a minus, a one or an i.
@@ -69,8 +174,7 @@ fn Document.load_font(mut d: Document, font: u32) {
     d.resources.fonts[i].loaded = true
     let dict = d.resources.fonts[i].dict.clone()
     let kind = d.name(dict, "Subtype") ?? ""
-    let read: Option<Font> = if kind == "Type0" { d.composite_font(dict) } else { .Some(d.simple_font(dict, kind)) }
-    if move read is .Some(found) { d.resources.fonts[i].font = found }
+    d.resources.fonts[i].font = if kind == "Type0" { d.composite_font(dict) } else { d.simple_font(dict, kind) }
 }
 
 priv fn Document.meaning_of(mut d: Document, dict: pdf.object.Dict, outer: pdf.object.Dict) -> Option<Meaning> {
@@ -87,16 +191,25 @@ priv const NONSYMBOLIC: i64 = 32
 /// Beyond every code, and with room to count on for as many names as a file can hold.
 priv const MAX_CODE: f64 = 1.0e15
 
-/// A font with one byte per code.
-priv fn Document.simple_font(mut d: Document, dict: pdf.object.Dict, kind: str) -> Font {
+/// A font with one byte per code. Its codes mean what the file says, else what the glyph names say, else what the font program names
+/// them. With `completing`, the last two are also read for a font that has the first.
+priv fn Document.simple_font(mut d: Document, dict: pdf.object.Dict, kind: str, completing: bool = false) -> Font {
     let font = Font.new()
     let descriptor = d.dict(dict, "FontDescriptor") ?? pdf.object.Dict.new()
     let described = d.dict(dict, "FontDescriptor").is_some()
     let name = d.shown_name(dict, kind)
     let base_font = d.name(dict, "BaseFont") ?? ""
+    let has_map = false
+    if move d.meaning_of(dict, dict) is .Some(meaning) { font.meaning = meaning; has_map = true }
+    // Unpacking the font program takes longer than all the rest, so it is left alone while the file says what the codes mean.
     let program: Vec<u8> = []
-    for key in ["FontFile", "FontFile2", "FontFile3"] { if program.is_empty() { program = d.stream_under(descriptor, key) ?? [] } }
-    let embedded = !program.is_empty()
+    let embedded = false
+    for key in ["FontFile", "FontFile2", "FontFile3"] {
+        if embedded { break }
+        if has_map && !completing { embedded = d.has_stream(descriptor, key); continue }
+        program = d.stream_under(descriptor, key) ?? []
+        embedded = !program.is_empty()
+    }
     let first = d.whole(dict, "FirstChar") ?? 0
 
     // The glyph names: an encoding, and the differences from it.
@@ -127,26 +240,7 @@ priv fn Document.simple_font(mut d: Document, dict: pdf.object.Dict, kind: str) 
     let encoding = base ?? default_encoding(name, kind, flags, embedded, symbol_font, differences.len() > 0)
     let names = [if differences.get_view(code.to_u32()) is .Some(glyph) { glyph.to_owned() } else { encoding.glyph(code) } for code in 0u64..256]
 
-    // What the codes mean: as the file says, else by the glyph names, else as the font program names them.
-    let named = [if glyph == ".notdef" { "" } else { glyph.clone() } for glyph in names]
     let has_encoding = base.is_some() || differences.len() > 0
-    if move d.meaning_of(dict, dict) is .Some(meaning) {
-        font.meaning = meaning
-        if embedded && has_encoding && font.meaning.identity.is_none() {
-            let more = named_meaning(named, base)
-            for code in 0u32..256 { if !font.meaning.texts.contains(code) { if more.get_view(code) is .Some(text) { font.meaning.texts.insert(code, text.to_owned()) } } }
-        }
-    } else {
-        font.meaning.texts = named_meaning(named, base)
-        if embedded && base.is_none() && kind != "Type3" {
-            let own = program_encoding(program)
-            if own.is_empty() && !has_encoding && flags & SYMBOLIC != 0 && encoding != .WinAnsi && has_only_windows_names(program) { own = [pdf.object.Encoding.WinAnsi.glyph(code) for code in 0u64..256] }
-            for code in 0..own.len() {
-                if own[code].is_empty() || differences.contains(code.to_u32()) { continue }
-                if glyph_character(own[code]) is .Some(found) { font.meaning.texts.insert(code.to_u32(), character(found)) }
-            }
-        }
-    }
 
     // How wide they are: as the file says, else as the standard font it looks like.
     let stand_in_font = pdf.object.stand_in(if described { base_font } else { name })
@@ -161,6 +255,31 @@ priv fn Document.simple_font(mut d: Document, dict: pdf.object.Dict, kind: str) 
         }
         if stand_in_font == 0 { font.default_width = 600.0 }
     }
+    font.is_searched = !has_map
+    if !has_map || completing {
+        // A map that leaves out a code the font draws, as those of some TeX files do, is completed in the same way.
+        let named = named_by_glyphs(name, names, base)
+        if embedded && base.is_none() && kind != "Type3" {
+            let own = program_encoding(program)
+            if own.is_empty() && !has_encoding && flags & SYMBOLIC != 0 && encoding != .WinAnsi && has_only_windows_names(program) { own = [pdf.object.Encoding.WinAnsi.glyph(code) for code in 0u64..256] }
+            for code in 0..own.len() {
+                if own[code].is_empty() || differences.contains(code.to_u32()) { continue }
+                let text = own_symbol(name, own[code]) ?? glyph_text(own[code]) ?? ""
+                if !text.is_empty() { named.insert(code.to_u32(), text) }
+            }
+        }
+        // A return or tab that ended up in a text shows nothing. In the fonts of TeX these codes are ligatures and Greek.
+        for code in 9u32..14 {
+            let is_blank = if kind == "TrueType" && embedded { !draws(program, code) } else { kind == "TrueType" || !embedded && kind != "Type3" } || differences.get_view(code) is .Some(".notdef")
+            if is_blank && !named.contains(code) { named.insert(code, " ") }
+        }
+        if has_map {
+            for code in 0u32..256 {
+                if font.meaning.texts.get_view(code) is .Some(text) { if !says_nothing(text) { continue } }
+                if named.get_view(code) is .Some(text) { font.meaning.texts.insert(code, text.to_owned()) }
+            }
+        } else { font.meaning.texts = named }
+    }
     if !embedded && kind == "Type1" { for code in 0u64..256 { if names[code].is_empty() { font.empty.push(code.to_u32()) } } }
     if kind == "Type3" {
         let matrix = d.numbers(dict, "FontMatrix", 6) ?? [0.001, 0.0, 0.0, 0.001, 0.0, 0.0]
@@ -170,6 +289,13 @@ priv fn Document.simple_font(mut d: Document, dict: pdf.object.Dict, kind: str) 
         if height > 0.0 && matrix[0] != 0.001 { font.type3_height = .Some(height * matrix[3]) }
     }
     font
+}
+
+/// What the names of an encoding say, by code.
+priv fn named_by_glyphs(font: str, names: [str], base: Option<pdf.object.Encoding>) -> Map<u32, str> {
+    let out = named_meaning([if glyph == ".notdef" { "" } else { glyph.clone() } for glyph in names], base)
+    if font.contains("Dingbats") || font.contains("LASY") { for code in 0..names.len() { if own_symbol(font, names[code]) is .Some(text) { out.insert(code.to_u32(), text) } } }
+    out
 }
 
 priv fn encoding_named(name: str) -> Option<pdf.object.Encoding> {
@@ -191,24 +317,24 @@ priv fn default_encoding(name: str, kind: str, flags: i64, embedded: bool, symbo
     if kind == "TrueType" && flags & NONSYMBOLIC == 0 { .WinAnsi } else { .Standard }
 }
 
-/// A font with a map from bytes to glyphs, of up to four bytes per code. `None` when its map is one of the many for Chinese,
-/// Japanese and Korean that a reader has to bring itself.
-priv fn Document.composite_font(mut d: Document, outer: pdf.object.Dict) -> Option<Font> {
-    let .Some(dict) = d.descendant(outer) else { return .None }
+/// A font with a map from bytes to glyphs, of up to four bytes per code.
+priv fn Document.composite_font(mut d: Document, outer: pdf.object.Dict) -> Font {
+    let .Some(dict) = d.descendant(outer) else { return Font.unreadable(.Damaged, true) }
     let font = Font.new()
     let cmap: Option<CMap> = match move d.get(outer, "Encoding") {
-        .Name(name) => if name == "Identity-H" || name == "Identity-V" { .Some(CMap.identity(name == "Identity-V")) } else { .None },
-        _ => if d.stream_under(outer, "Encoding") is .Some(data) { parse_cmap(data) } else { .None },
+        .Name(name) => if name == "Identity-H" || name == "Identity-V" { .Some(CMap.identity(name == "Identity-V")) } else if NamedMap.of(name) is .Some(named) { .Some(CMap.of(named)) } else { .None },
+        _ => match outer.get_view("Encoding") { .Some(.Ref { number, .. }) => d.cmap_in(number, 0), _ => .None },
     }
-    let .Some(map) = move cmap else { return .None }
+    let .Some(map) = move cmap else {
+        let unknown = Font.unreadable(.UnknownCMap, true)
+        if move d.meaning_of(dict, outer) is .Some(meaning) { unknown.meaning = meaning }
+        return unknown
+    }
+    if d.dict(dict, "CIDSystemInfo") is .Some(system) { if d.font_text(system, "Registry") == "Adobe" { font.collection = Collection.of(d.font_text(system, "Ordering")) } }
+    if font.collection.is_none() { if map.named is .Some(named) { font.collection = .Some(named.collection()) } }
     font.vertical = map.vertical
     font.cmap = .Some(move map)
-    if move d.meaning_of(dict, outer) is .Some(meaning) { font.meaning = meaning } else {
-        if d.dict(dict, "CIDSystemInfo") is .Some(system) {
-            let ordering = d.font_text(system, "Ordering")
-            if d.font_text(system, "Registry") == "Adobe" && (ordering == "GB1" || ordering == "CNS1" || ordering == "Japan1" || ordering == "Korea1") { return .None }
-        }
-    }
+    if move d.meaning_of(dict, outer) is .Some(meaning) { font.meaning = meaning }
     font.default_width = (d.number(dict, "DW") ?? 1000.0).ceil()
     let widths = d.array(dict, "W") ?? []
     d.each_width(widths, 1, mut font.widths)
@@ -217,7 +343,26 @@ priv fn Document.composite_font(mut d: Document, outer: pdf.object.Dict) -> Opti
         let heights = d.array(dict, "W2") ?? []
         d.each_width(heights, 3, mut font.vertical_widths)
     }
-    .Some(font)
+    font
+}
+
+/// CMaps that build on one another: no real file has more than two.
+priv const MAX_BASES: u64 = 8
+
+/// The CMap in a stream. It may name the map it builds on in its dictionary alone.
+priv fn Document.cmap_in(mut d: Document, number: u32, depth: u64) -> Option<CMap> {
+    let .Some(data) = d.stream_bytes(number) else { return .None }
+    let map = parse_cmap(data)
+    let .Some(span) = d.stream(number) else { return if map.needs_base { .None } else { .Some(map) } }
+    if map.named.is_some() || map.identity { return .Some(map) }
+    let base: Option<CMap> = match span.dict.get_view("UseCMap") {
+        .None => return if map.needs_base { .None } else { .Some(map) },
+        .Some(.Name(name)) => if name.starts_with("Identity-") { .Some(CMap.identity(false)) } else if NamedMap.of(name) is .Some(named) { .Some(CMap.of(named)) } else { .None },
+        .Some(.Ref { number: next, .. }) => if depth < MAX_BASES { d.cmap_in(next, depth + 1) } else { .None },
+        _ => .None,
+    }
+    let .Some(below) = move base else { return .None }
+    .Some(map.on(below))
 }
 
 /// `first [w w w]` and `first last w`, where each `w` is `size` numbers of which the first counts.

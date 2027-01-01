@@ -27,6 +27,8 @@ struct Resources {
 /// What `/Name Do` draws.
 @derive(Copy)
 enum Drawn {
+    /// The file does not have it.
+    Gone
     Nothing
     Form(u32)
     /// One pixel: larger images are left out. `solid` for a mask that is all paint.
@@ -35,6 +37,8 @@ enum Drawn {
 
 struct Form {
     data: Vec<u8>
+    /// Not all of `data` could be unpacked.
+    damaged: bool
     matrix: Option<[f64; 6]>
     /// `None` when it has no resources of its own: then it uses those of the place it is drawn from.
     scope: Option<u32>
@@ -122,9 +126,10 @@ fn Document.layers_of(mut d: Document, value: pdf.object.Object) -> Vec<u32> {
 fn Document.object_named(mut d: Document, scope: u32, name: str) -> Drawn {
     if d.resources.scopes[scope.to_u64()].objects.get_view(name) is .Some(known) { return known.to_owned() }
     let raw = d.named(scope, "XObject", name)
-    let found: Drawn = .Nothing
+    let found: Drawn = .Gone
     if raw is .Ref { number, .. } {
         if d.stream(number) is .Some(span) {
+            found = .Nothing
             let kind = d.name(span.dict, "Subtype") ?? ""
             if kind == "Form" { found = .Form(d.form(number, span)) }
             if kind == "Image" { found = d.pixel(number, span) }
@@ -140,9 +145,12 @@ fn Document.form(mut d: Document, number: u32, span: Span) -> u32 {
     let layers: Option<Vec<u32>> = if span.dict.get_view("OC") is .Some(value) { .Some(d.layers_of(value)) } else { .None }
     let matrix: Option<[f64; 6]> = if d.numbers(span.dict, "Matrix", 6) is .Some(m) { .Some([m[0], m[1], m[2], m[3], m[4], m[5]]) } else { .None }
     let group = d.dict(span.dict, "Group").is_some()
-    let data = d.unpack(span) ?? []
+    d.damaged = false
+    let unpacked = d.unpack(span)
+    let damaged = d.damaged || unpacked.is_none()
+    let data = move unpacked ?? []
     let form = d.resources.forms.len().to_u32()
-    d.resources.forms.push(Form { data, matrix, scope, group, layers, open: false })
+    d.resources.forms.push(Form { data, damaged, matrix, scope, group, layers, open: false })
     d.resources.form_of_object.insert(number, form)
     form
 }

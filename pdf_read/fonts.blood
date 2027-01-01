@@ -4,8 +4,8 @@ namespace pdf.read
 struct FontEntry { dict: pdf.object.Dict, name: str, font: Font, loaded: bool }
 
 /// Stands in for a font that a page names and the file does not have.
-priv const FALLBACK_FONT: u32 = 0
-/// A font that cannot be read: its text is left out.
+const FALLBACK_FONT: u32 = 0
+/// A font that cannot be read: its text is a row of U+FFFD.
 const BROKEN_FONT: u32 = 1
 
 fn builtin_fonts() -> Vec<FontEntry> {
@@ -13,7 +13,10 @@ fn builtin_fonts() -> Vec<FontEntry> {
     fallback.set("Subtype", pdf.object.Object.name("FallbackType"))
     fallback.set("BaseFont", pdf.object.Object.name("Helvetica"))
     fallback.set("Encoding", pdf.object.Object.name("WinAnsiEncoding"))
-    [FontEntry { dict: fallback, name: "Helvetica", font: Font.broken(), loaded: false }, FontEntry { dict: pdf.object.Dict.new(), name: "", font: Font.broken(), loaded: true }]
+    [
+        FontEntry { dict: fallback, name: "Helvetica", font: Font.new(), loaded: false },
+        FontEntry { dict: pdf.object.Dict.new(), name: "", font: Font.unreadable(.Damaged, false), loaded: true },
+    ]
 }
 
 /// The name of a font as the file gives it, with the tag of a subset: `ABCDEF+Arial`.
@@ -48,7 +51,7 @@ priv fn Document.add_font(mut d: Document, dict: pdf.object.Dict, raw: pdf.objec
     if d.resources.font_of_key.get_view(key) is .Some(known) { return known }
     let font = d.resources.fonts.len().to_u32()
     let shown = d.shown_name(inner, kind)
-    d.resources.fonts.push(FontEntry { dict: dict.clone(), name: shown, font: Font.broken(), loaded: false })
+    d.resources.fonts.push(FontEntry { dict: dict.clone(), name: shown, font: Font.new(), loaded: false })
     d.resources.font_of_key.insert(move key, font)
     font
 }

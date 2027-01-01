@@ -73,6 +73,26 @@ fn Document.object(mut d: Document, number: u32) -> pdf.object.Object {
     }
 }
 
+/// The file holds this object and it is null. `object` also gives null for what it cannot read.
+fn Document.says_null(mut d: Document, number: u32) -> bool {
+    if number.to_u64() >= d.places.len() { return false }
+    match d.places[number.to_u64()] {
+        .Unknown | .Free => false,
+        .At { .. } => match d.body_of(number) { .Some(at) => is_null_at(d.data, at), .None => false },
+        .Packed { stream } => {
+            d.load_pack(stream)
+            let .Some(pack) = d.packs.get_view(stream) else { return false }
+            match pack.starts.get_view(number) { .Some(at) => is_null_at(pack.data, at), .None => false }
+        },
+    }
+}
+
+priv fn is_null_at(data: [u8], from: u64) -> bool {
+    let at = from
+    skip_space(data, mut at)
+    take_word(data, mut at, b"null")
+}
+
 /// Where the object itself starts, behind `5 0 obj`.
 fn Document.body_of(mut d: Document, number: u32) -> Option<u64> {
     if number.to_u64() >= d.places.len() { return .None }
@@ -150,16 +170,18 @@ fn Document.unpack(mut d: Document, span: Span) -> Option<Vec<u8>> {
             }
         }
     }
+    let damaged = false
     for i in 0..filters.len() {
         let own = match parms { .Array(items) => if i < items.len() { d.resolve(items[i]) } else { pdf.object.Object.Null }, _ => parms.clone() }
         let dict = match move own { .Dictionary(found) => d.resolve_values(found), _ => pdf.object.Dict.new() }
         let limit = d.unpack_left
-        let next = if current is .Some(input) { apply_filter(filters[i], input, dict, limit) } else { apply_filter(filters[i], d.data[span.from..span.to], dict, limit) }
+        let next = if current is .Some(input) { apply_filter(filters[i], input, dict, limit, mut damaged) } else { apply_filter(filters[i], d.data[span.from..span.to], dict, limit, mut damaged) }
         let .Some(bytes) = move next else { return .None }
         if bytes.len() >= limit { d.exceeded = true }
         d.unpack_left -= std.num.min(bytes.len(), d.unpack_left)
         current = .Some(move bytes)
     }
+    if damaged { d.damaged = true }
     if move current is .Some(bytes) { return .Some(bytes) }
     .Some(d.data[span.from..span.to].to_vec())
 }
@@ -177,6 +199,11 @@ fn Document.resolve_values(mut d: Document, dict: pdf.object.Dict) -> pdf.object
 fn Document.stream_bytes(mut d: Document, number: u32) -> Option<Vec<u8>> {
     let .Some(span) = d.stream(number) else { return .None }
     d.unpack(span)
+}
+
+/// Whether a dictionary points at a stream under `key`, without unpacking it.
+fn Document.has_stream(mut d: Document, dict: pdf.object.Dict, key: str) -> bool {
+    match dict.get_view(key) { .Some(.Ref { number, .. }) => d.stream(number).is_some(), _ => false }
 }
 
 /// The stream a dictionary points at under `key`, unpacked.
