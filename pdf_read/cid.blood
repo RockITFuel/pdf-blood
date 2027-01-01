@@ -1,0 +1,63 @@
+/// Fonts for Chinese, Japanese and Korean: what Adobe's glyph numbers (CIDs) stand for, and the codes of the CMaps that a PDF
+/// names and leaves to its reader.
+namespace pdf.read
+
+/// A character collection: a CID means the same in every font of it.
+@derive(Copy, Eq, Show)
+enum Collection { Japan1, Gb1, Cns1, Korea1 }
+
+fn Collection.of(ordering: str) -> Option<Collection> {
+    match ordering { "Japan1" => .Some(.Japan1), "GB1" => .Some(.Gb1), "CNS1" => .Some(.Cns1), "Korea1" => .Some(.Korea1), _ => .None }
+}
+
+/// The text of a CID; empty when the collection gives it none.
+fn Collection.text(c: Collection, cid: u32) -> str {
+    match c {
+        .Japan1 => text_of_cid(JAPAN1_UNICODE, JAPAN1_WIDE, JAPAN1_JOINED, JAPAN1_JOINED_TEXTS, cid),
+        .Gb1 => text_of_cid(GB1_UNICODE, GB1_WIDE, GB1_JOINED, GB1_JOINED_TEXTS, cid),
+        .Cns1 => text_of_cid(CNS1_UNICODE, CNS1_WIDE, CNS1_JOINED, CNS1_JOINED_TEXTS, cid),
+        .Korea1 => text_of_cid(KOREA1_UNICODE, KOREA1_WIDE, KOREA1_JOINED, KOREA1_JOINED_TEXTS, cid),
+    }
+}
+
+/// The first CID of a character, 0 when the collection does not have it.
+fn Collection.cid_of(c: Collection, character: u32) -> u32 {
+    match c {
+        .Japan1 => cid_of_character(JAPAN1_UNICODE, JAPAN1_WIDE, character),
+        .Gb1 => cid_of_character(GB1_UNICODE, GB1_WIDE, character),
+        .Cns1 => cid_of_character(CNS1_UNICODE, CNS1_WIDE, character),
+        .Korea1 => cid_of_character(KOREA1_UNICODE, KOREA1_WIDE, character),
+    }
+}
+
+priv fn text_of_cid(unicode: [u16], wide: [u32], joined: [u16], texts: [str], cid: u32) -> str {
+    let i = cid.to_u64()
+    if i >= unicode.len() { return "" }
+    if unicode[i] != 0 { return character(unicode[i].to_u32()) }
+    for k in 0..wide.len() / 2 { if wide[k * 2] == cid { return character(wide[k * 2 + 1]) } }
+    for k in 0..joined.len() { if joined[k].to_u32() == cid { return texts[k].clone() } }
+    ""
+}
+
+priv fn cid_of_character(unicode: [u16], wide: [u32], character: u32) -> u32 {
+    if character == 0 { return 0 }
+    if character < 0x10000 { for i in 0..unicode.len() { if unicode[i].to_u32() == character { return i.to_u32() } }; return 0 }
+    for k in 0..wide.len() / 2 { if wide[k * 2 + 1] == character { return wide[k * 2] } }
+    0
+}
+
+/// The character of a code in UTF-16: one unit, or a pair.
+fn character_of(code: u32) -> u32 { if code < 0x10000 { code } else { (((code >> 16) & 0x3ff) << 10) + (code & 0x3ff) + 0x10000 } }
+
+/// In the pairs of a CMap. `None` when it does not list the code, 0 when it lists it as no glyph.
+priv fn listed_cid(ranges: [u32], code: u32) -> Option<u32> {
+    let low: u64 = 0
+    let high = ranges.len() / 2
+    while low < high {
+        let middle = (low + high) / 2
+        let first = ranges[middle * 2]
+        let packed = ranges[middle * 2 + 1]
+        if code < first { high = middle } else if code - first > packed >> 16 { low = middle + 1 } else { return .Some((packed & 0xffff) + code - first) }
+    }
+    .None
+}

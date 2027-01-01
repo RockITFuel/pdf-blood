@@ -150,16 +150,18 @@ fn Document.unpack(mut d: Document, span: Span) -> Option<Vec<u8>> {
             }
         }
     }
+    let damaged = false
     for i in 0..filters.len() {
         let own = match parms { .Array(items) => if i < items.len() { d.resolve(items[i]) } else { pdf.object.Object.Null }, _ => parms.clone() }
         let dict = match move own { .Dictionary(found) => d.resolve_values(found), _ => pdf.object.Dict.new() }
         let limit = d.unpack_left
-        let next = if current is .Some(input) { apply_filter(filters[i], input, dict, limit) } else { apply_filter(filters[i], d.data[span.from..span.to], dict, limit) }
+        let next = if current is .Some(input) { apply_filter(filters[i], input, dict, limit, mut damaged) } else { apply_filter(filters[i], d.data[span.from..span.to], dict, limit, mut damaged) }
         let .Some(bytes) = move next else { return .None }
         if bytes.len() >= limit { d.exceeded = true }
         d.unpack_left -= std.num.min(bytes.len(), d.unpack_left)
         current = .Some(move bytes)
     }
+    if damaged { d.damaged = true }
     if move current is .Some(bytes) { return .Some(bytes) }
     .Some(d.data[span.from..span.to].to_vec())
 }

@@ -3,10 +3,14 @@ namespace pdf.read
 
 priv const MAX_BLOCKS: u64 = 100_000_000
 
-/// `None` for an image format, which holds no operators and no text.
-priv fn apply_filter(name: str, input: [u8], parms: pdf.object.Dict, limit: u64) -> Option<Vec<u8>> {
+/// What may follow the data of a whole stream: a checksum and the end of a line, and some more in careless files. Damage can look
+/// like the end of the data, and then far more is left.
+priv const MAX_TRAILER: u64 = 64
+
+/// `None` for an image format, which holds no operators and no text. `damaged` is set when a part of the data could not be unpacked.
+priv fn apply_filter(name: str, input: [u8], parms: pdf.object.Dict, limit: u64, mut damaged: bool) -> Option<Vec<u8>> {
     match name {
-        "FlateDecode" | "Fl" => .Some(undo_predictor(inflate(input, limit), parms)),
+        "FlateDecode" | "Fl" => .Some(undo_predictor(inflate(input, limit, mut damaged), parms)),
         "LZWDecode" | "LZW" => .Some(undo_predictor(unpack_lzw(input, parameter(parms, "EarlyChange", 1), limit), parms)),
         "ASCII85Decode" | "A85" => .Some(decode_ascii85(input)),
         "ASCIIHexDecode" | "AHx" => {
@@ -30,12 +34,17 @@ priv fn parameter(parms: pdf.object.Dict, key: str, otherwise: u64) -> u64 {
 }
 
 /// The checksum at the end is not looked at: AutoCAD leaves it out.
-priv fn inflate(input: [u8], limit: u64) -> Vec<u8> {
+priv fn inflate(input: [u8], limit: u64, mut damaged: bool) -> Vec<u8> {
     let out: Vec<u8> = []
-    if input.len() < 2 { return out }
+    if input.len() < 2 { damaged = !input.is_empty(); return out }
     let header = input[0].to_u64() * 256 + input[1].to_u64()
-    if input[0] & 15 != 8 || header % 31 != 0 || input[1] & 0x20 != 0 { return out }
-    if inflate_up_to(input[2..], limit, mut out) { return out }
+    if input[0] & 15 != 8 || header % 31 != 0 || input[1] & 0x20 != 0 { damaged = true; return out }
+    match inflate_prefix(input[2..], limit, mut out) {
+        .Some(.Complete { consumed, .. }) => { if consumed + MAX_TRAILER < input.len() - 2 { damaged = true }; return out },
+        .Some(.PrefixReached { .. }) => return out,
+        .Some(.NeedInput { .. }) => { damaged = true; return out },
+        .None => damaged = true,
+    }
     // Damaged: `std` then gives nothing back, but it does stop before the damage when it is asked for less. So the most it can
     // give is searched for, first doubling and then halving the step.
     let good: u64 = 0
@@ -51,10 +60,12 @@ priv fn inflate(input: [u8], limit: u64) -> Vec<u8> {
 }
 
 /// At most `limit` bytes. False when the data is damaged before that; data that only ends too early is not.
-priv fn inflate_up_to(input: [u8], limit: u64, mut out: Vec<u8>) -> bool {
+priv fn inflate_up_to(input: [u8], limit: u64, mut out: Vec<u8>) -> bool { inflate_prefix(input, limit, mut out).is_some() }
+
+priv fn inflate_prefix(input: [u8], limit: u64, mut out: Vec<u8>) -> Option<std.compress.deflate.InflatePrefix> {
     out.clear()
     let options = std.compress.deflate.Options { max_out: limit, max_blocks: MAX_BLOCKS, size_hint: std.num.min(input.len() * 4, limit) }
-    (try std.compress.deflate.inflate_prefix_into(input, options, std.compress.deflate.WINDOW, mut out)).is_ok()
+    (try std.compress.deflate.inflate_prefix_into(input, options, std.compress.deflate.WINDOW, mut out)).ok()
 }
 
 priv fn undo_predictor(move data: Vec<u8>, parms: pdf.object.Dict) -> Vec<u8> {

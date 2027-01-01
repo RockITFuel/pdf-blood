@@ -5,7 +5,15 @@
 namespace pdf.read
 
 @derive(Copy, Eq, Show)
-pub enum PageKind { Text, Mixed, Scan, Empty }
+pub enum PageKind {
+    Text
+    Mixed
+    Scan
+    /// It shows text or holds operators, and none of it could be read. Never the same as `Empty`.
+    Unreadable
+    /// It shows nothing.
+    Empty
+}
 
 @derive(Copy, Eq, Show)
 pub enum OcrReason { Undecodable, PoorLayer, DrawnText, UnreadPicture, AnnotationText }
@@ -38,6 +46,8 @@ pub struct PageInspection {
     pub images: u64
     pub image_coverage: f64
     pub large_images: Vec<LargeImage>
+    /// What was lost of the text, and why.
+    pub status: TextStatus
 }
 
 priv const LISTED_SHARE: f64 = 0.05
@@ -74,18 +84,19 @@ pub fn Document.inspect(mut d: Document, page: u64) -> PageInspection fails { Er
     if page >= d.pages.len() { fail .NoSuchPage }
     let frame = PageFrame.of(d.pages[page])
     let page_box = frame.box()
-    let items = d.text(page)?
+    let PageText { items, status } = d.page_text(page)?
     let media = d.scan_page_media(page, frame)
     let drawing = d.drawing(page)?
 
     let centres: Vec<(f64, f64)> = []
-    let wording = check_wording(frame, items, media, mut centres)
+    let wording = check_wording(frame, items, status, media, mut centres)
 
     let grid_cells: Vec<bool> = Vec.filled(4096, false)
     let coverage = image_grid_coverage(media.images, page_box, mut grid_cells)
 
     let areas: Vec<OcrArea> = []
     if wording.undecoded is .Some(ubox) { add_ocr_area(mut areas, .Undecodable, ubox) }
+    if status.content == .Missing || (status.content == .Cut && wording.readable == 0) { add_ocr_area(mut areas, .Undecodable, page_box) }
     d.check_annotation_text(page, frame, mut areas)
 
     let drawn_box = detect_drawn_text(frame, drawing, items, wording.readable)
@@ -111,8 +122,8 @@ pub fn Document.inspect(mut d: Document, page: u64) -> PageInspection fails { Er
         if coverage >= 0.5 { .Mixed } else { .Text }
     } else if coverage >= LISTED_SHARE || has_drawn {
         .Scan
-    } else if wording.unreadable > 0 {
-        .Text
+    } else if wording.unreadable > 0 || status.content != .Whole {
+        .Unreadable
     } else {
         .Empty
     }
@@ -128,6 +139,7 @@ pub fn Document.inspect(mut d: Document, page: u64) -> PageInspection fails { Er
         images: media.images.len(),
         image_coverage: coverage,
         large_images: large,
+        status,
     }
 }
 
@@ -364,7 +376,7 @@ priv fn close_word_check(mut classes: Vec<u8>, font_idx: u64, in_layer_count: u6
     classes.clear()
 }
 
-priv fn check_wording(frame: PageFrame, items: [TextItem], media: MediaScan, mut centres: Vec<(f64, f64)>) -> WordingResult {
+priv fn check_wording(frame: PageFrame, items: [TextItem], status: TextStatus, media: MediaScan, mut centres: Vec<(f64, f64)>) -> WordingResult {
     let out = WordingResult { readable: 0, unreadable: 0, undecoded: .None, layer: 0, layer_poor: false, layer_box: .None }
     let fonts: Vec<FontCheck> = []
     let count = LayerCount { signs: 0, odd: 0, short: 0, han: 0, runs: 0, pieces: 0 }
@@ -415,6 +427,7 @@ priv fn check_wording(frame: PageFrame, items: [TextItem], media: MediaScan, mut
             if !is_readable_scalar(scalar) {
                 out.unreadable += 1
                 fonts[fi].unreadable += 1
+                // Lost characters are all a U+FFFD: `status` knows how many there were.
                 let mark = (14695981039346656037u64 ^ scalar.to_u64()).wrapping_mul(1099511628211)
                 if fonts[fi].kinds.len() < FEW_KINDS && !fonts[fi].kinds.contains(mark) { fonts[fi].kinds.push(mark) }
                 fonts[fi].box = .Some(if fonts[fi].box is .Some(b) { Box.union(b, ibox) } else { ibox })
@@ -448,9 +461,10 @@ priv fn check_wording(frame: PageFrame, items: [TextItem], media: MediaScan, mut
     for f in fonts {
         total_letters += f.letters
         total_unreadable += f.unreadable
-        total_kinds += f.kinds.len()
+        total_kinds += f.kinds.len() + status.codes_lost(f.id)
     }
-    if total_unreadable * 2 > total_letters && total_unreadable >= FEW_SIGNS && total_kinds >= FEW_KINDS {
+    // A few marks without a meaning are bullets and rules, unless there is nothing else.
+    if out.readable == 0 || (total_unreadable * 2 > total_letters && total_unreadable >= FEW_SIGNS && total_kinds >= FEW_KINDS) {
         for f in fonts {
             if f.box is .Some(b) {
                 out.undecoded = .Some(if out.undecoded is .Some(a) { Box.union(a, b) } else { b })
@@ -458,7 +472,7 @@ priv fn check_wording(frame: PageFrame, items: [TextItem], media: MediaScan, mut
         }
     }
     for f in fonts {
-        let lost = f.unreadable >= FEW_UNREADABLE && f.kinds.len() >= FEW_KINDS && f.unreadable * 10 >= f.letters
+        let lost = f.unreadable >= FEW_UNREADABLE && f.kinds.len() + status.codes_lost(f.id) >= FEW_KINDS && f.unreadable * 10 >= f.letters
         let scrambled = f.broken >= 10 && f.broken * 5 >= f.words
         if lost || scrambled {
             let b = if f.box is .Some(fb) { if scrambled { whole } else { fb } } else { whole }

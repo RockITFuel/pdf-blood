@@ -164,3 +164,84 @@ fn has_only_windows_names(data: [u8]) -> bool {
     }
     false
 }
+
+/// The characters a TrueType font has glyphs for, by glyph: its own table the other way around. A font from AutoCAD has a
+/// `ToUnicode` for digits alone, and only this says what its letters are.
+fn characters_of_glyphs(data: [u8]) -> Map<u32, u32> {
+    let out = Map.new<u32, u32>()
+    let .Some(table) = unicode_table(data) else { return out }
+    match u16_at(data, table) {
+        4 => {
+            let size = (u16_at(data, table + 6) / 2).to_u64()
+            let ends = table + 14
+            let starts = ends + size * 2 + 2
+            for i in 0..size {
+                let first = u16_at(data, starts + i * 2)
+                let last = u16_at(data, ends + i * 2)
+                let delta = u16_at(data, starts + (size + i) * 2)
+                let place = starts + (size * 2 + i) * 2
+                let offset = u16_at(data, place).to_u64()
+                if last < first || starts + (size * 3) * 2 > data.len() { continue }
+                for code in first..last + 1 {
+                    let glyph = code
+                    if offset != 0 {
+                        glyph = u16_at(data, place + offset + (code - first).to_u64() * 2)
+                        if glyph == 0 { continue }
+                    }
+                    add_character(mut out, (glyph + delta) & 0xffff, code)
+                }
+            }
+        },
+        6 => for i in 0..u16_at(data, table + 8).to_u64() { add_character(mut out, u16_at(data, table + 10 + i * 2), u16_at(data, table + 6) + i.to_u32()) },
+        12 => {
+            // The file chooses how many groups there are and how far each goes.
+            let left: u64 = 200_000
+            for i in 0..std.num.min(u32_at(data, table + 12), data.len() / 12) {
+                let group = table + 16 + i * 12
+                let first = u32_at(data, group)
+                let last = u32_at(data, group + 4)
+                if last < first || last > 0x10ffff || last - first >= left { break }
+                left -= last - first + 1
+                for code in first..last + 1 { add_character(mut out, ((u32_at(data, group + 8) + code - first) & 0xffff_ffff).to_u32(), code.to_u32()) }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+/// A number in the file, 0 past its end.
+priv fn u16_at(data: [u8], at: u64) -> u32 { if at + 2 <= data.len() { big_endian(data, at, 2).to_u32() } else { 0 } }
+
+priv fn u32_at(data: [u8], at: u64) -> u64 { if at + 4 <= data.len() { big_endian(data, at, 4) } else { 0 } }
+
+/// The first character of a glyph counts: a space is also a no-break space.
+priv fn add_character(mut out: Map<u32, u32>, glyph: u32, code: u32) {
+    if glyph != 0 && code >= 32 && code != 0xffff && !(code >= 0xe000 && code <= 0xf8ff) && !out.contains(glyph) { out.insert(glyph, code) }
+}
+
+/// Where the table for Unicode starts, the one for all planes first.
+priv fn unicode_table(data: [u8]) -> Option<u64> {
+    if data.len() < 12 { return .None }
+    for i in 0..big_endian(data, 4, 2) {
+        let entry = 12 + i * 16
+        if entry + 16 > data.len() { return .None }
+        if !starts_at(data, entry, b"cmap") { continue }
+        let at = big_endian(data, entry + 8, 4)
+        if at + 4 > data.len() { return .None }
+        let found: Option<u64> = .None
+        for k in 0..big_endian(data, at + 2, 2) {
+            let record = at + 4 + k * 8
+            if record + 8 > data.len() { break }
+            let table = at + big_endian(data, record + 4, 4)
+            if table + 16 > data.len() { continue }
+            match big_endian(data, record, 4) {
+                0x0003_000a | 0x0000_0004 | 0x0000_0006 => return .Some(table),
+                0x0003_0001 | 0x0000_0000 | 0x0000_0001 | 0x0000_0002 | 0x0000_0003 => found = .Some(table),
+                _ => {},
+            }
+        }
+        return found
+    }
+    .None
+}

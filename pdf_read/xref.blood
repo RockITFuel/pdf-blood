@@ -33,6 +33,8 @@ pub struct Document {
     /// Operators read for the page that is being read.
     priv operators: u64
     priv exceeded: bool
+    /// A stream could not be unpacked to its end. Set back before reading what it is asked about.
+    priv damaged: bool
     /// Object streams that are being read inside one another, and functions read so far: the file chooses both.
     priv open_packs: u64
     priv functions: u64

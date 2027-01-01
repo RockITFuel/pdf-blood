@@ -1,0 +1,66 @@
+/// What came of reading the text of a page: whether all of it was read, and if not, what was lost and why.
+namespace pdf.read
+
+/// Why the text of a font is lost.
+@derive(Copy, Eq, Show)
+pub enum FontFaultReason {
+    /// Nothing in the file or the font says which characters its codes are.
+    NoUnicode
+    /// It names a CMap that is not in the file and that this reader does not have.
+    UnknownCMap
+    /// Its dictionary is damaged.
+    Damaged
+}
+
+@derive(Copy, Eq, Show)
+pub struct FontFault {
+    /// Its name is `Document.font_name`.
+    pub font: u32
+    pub reason: FontFaultReason
+    /// How often it drew a character that is lost, and how many different ones.
+    pub glyphs: u64
+    pub codes: u64
+}
+
+/// How much of the operators of a page could be read.
+@derive(Copy, Eq, Show)
+pub enum ContentState {
+    Whole
+    /// An operator was damaged: what the stream holds after it is not read.
+    Cut
+    /// A stream is missing or could not be unpacked to its end.
+    Missing
+}
+
+pub struct TextStatus {
+    /// Characters drawn on the page, without spaces.
+    pub glyphs: u64
+    /// Of those, the ones without a known meaning. Each is a U+FFFD in the text, so that the gap can be seen.
+    pub lost: u64
+    /// Of those, the ones that only have their code for a meaning, or a private character. Mostly right, never certain.
+    pub guessed: u64
+    pub content: ContentState
+    pub faults: Vec<FontFault>
+}
+
+/// The text of a page and what came of reading it.
+pub struct PageText { pub items: Vec<TextItem>, pub status: TextStatus }
+
+fn TextStatus.new() -> TextStatus { TextStatus { glyphs: 0, lost: 0, guessed: 0, content: .Whole, faults: [] } }
+
+/// Nothing was lost.
+pub fn TextStatus.is_complete(s: TextStatus) -> bool { s.lost == 0 && s.content == .Whole }
+
+/// `is_new` for the first time the page draws this code of the font.
+fn TextStatus.add_lost(mut s: TextStatus, font: u32, reason: FontFaultReason, is_new: bool) {
+    s.lost += 1
+    let codes: u64 = if is_new { 1 } else { 0 }
+    for i in 0..s.faults.len() { if s.faults[i].font == font { s.faults[i].glyphs += 1; s.faults[i].codes += codes; return } }
+    s.faults.push(FontFault { font, reason, glyphs: 1, codes })
+}
+
+/// A missing stream says more than a damaged operator.
+fn TextStatus.miss(mut s: TextStatus, content: ContentState) { if s.content != .Missing { s.content = content } }
+
+/// How many different codes of a font were lost.
+fn TextStatus.codes_lost(s: TextStatus, font: u32) -> u64 { for fault in s.faults { if fault.font == font { return fault.codes } }; 0 }

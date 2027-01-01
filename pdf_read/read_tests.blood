@@ -118,19 +118,38 @@ test "a damaged stream gives what stands before the damage" {
     let packed = std.compress.deflate.deflate_zlib(text)
     let middle = packed.len() / 2
     for i in middle..middle + 40 { packed[i] = 0xff }
-    let out = inflate(packed, 1_000_000)
+    let damaged = false
+    let out = inflate(packed, 1_000_000, mut damaged)
     let same = text.len() / 4
     assert out.len() > same
     assert std.bytes.eq(out[0..same], text.view_of()[0..same])
 }
 
+test "a stream that is cut off or broken is known to be damaged, a whole one is not" {
+    let text = std.bytes.Bytes.new()
+    for i in 0u64..20_000 { text.push_str("${i * 7919 % 100_003} ") }
+    let packed = std.compress.deflate.deflate_zlib(text)
+    let damaged = false
+    assert inflate(packed, 1_000_000, mut damaged).len() == text.len()
+    assert !damaged
+    // AutoCAD leaves out the checksum, and some writers count the end of the line.
+    let _ = inflate(packed[0..packed.len() - 4], 1_000_000, mut damaged)
+    assert !damaged
+    assert inflate(packed[0..packed.len() / 2], 1_000_000, mut damaged).len() > 0
+    assert damaged
+    damaged = false
+    let _ = inflate(b"no zlib data", 1_000_000, mut damaged)
+    assert damaged
+}
+
 test "the other filters" {
     let none = pdf.object.Dict.new()
-    assert apply_filter("ASCIIHexDecode", b"48 65 6C6c 6F>", none, 100) == Option<Vec<u8>>.Some(b"Hello")
-    assert apply_filter("ASCII85Decode", b"87cURDZ~>", none, 100) == Option<Vec<u8>>.Some(b"Hello")
-    assert apply_filter("RunLengthDecode", b"\x02abc\xfed\x80", none, 100) == Option<Vec<u8>>.Some(b"abcddd")
-    assert apply_filter("LZWDecode", b"\x80\x0b\x60\x50\x22\x0c\x0c\x85\x01", none, 100) == Option<Vec<u8>>.Some(b"-----A---B")
-    assert apply_filter("DCTDecode", b"x", none, 100).is_none()
+    let damaged = false
+    assert apply_filter("ASCIIHexDecode", b"48 65 6C6c 6F>", none, 100, mut damaged) == Option<Vec<u8>>.Some(b"Hello")
+    assert apply_filter("ASCII85Decode", b"87cURDZ~>", none, 100, mut damaged) == Option<Vec<u8>>.Some(b"Hello")
+    assert apply_filter("RunLengthDecode", b"\x02abc\xfed\x80", none, 100, mut damaged) == Option<Vec<u8>>.Some(b"abcddd")
+    assert apply_filter("LZWDecode", b"\x80\x0b\x60\x50\x22\x0c\x0c\x85\x01", none, 100, mut damaged) == Option<Vec<u8>>.Some(b"-----A---B")
+    assert apply_filter("DCTDecode", b"x", none, 100, mut damaged).is_none()
 }
 
 test "each way a row of a table is made smaller" {

@@ -53,3 +53,105 @@ test "the glyph names of TeX's symbol fonts are known" {
     ))?
     assert all_text(mut d)? == "△⟨⟩ϵ"
 }
+
+/// Two bytes in hexadecimal.
+priv fn hex16(value: u32) -> str {
+    let out: str = ""
+    let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F"]
+    for shift in [12u32, 8, 4, 0] { out.push(digits[((value >> shift) & 15).to_u64()]) }
+    out
+}
+
+test "the CMaps of China, Taiwan and Korea are read, and those in UTF-16" {
+    for (codes, cmap, ordering, expected) in [
+        ("D6D0CEC4", "GBK-EUC-H", "GB1", "中文"),
+        ("A4A4A4E5", "ETen-B5-H", "CNS1", "中文"),
+        ("C7D1B1DB", "KSCms-UHC-H", "Korea1", "한글"),
+        ("65E5672C", "UniJIS-UTF16-H", "Japan1", "日本"),
+        ("4E2D6587", "UniGB-UCS2-H", "GB1", "中文"),
+        ("93FA967B", "90ms-RKSJ-V", "Japan1", "日本"),
+    ] {
+        let d = open(cid_file(codes, cmap, ordering))?
+        assert all_text(mut d)? == expected
+        assert d.page_text(0)?.status.is_complete()
+    }
+}
+
+test "a number of a glyph in a collection is its character" {
+    let codes = "${hex16(Collection.Japan1.cid_of(0x65e5))}${hex16(Collection.Japan1.cid_of(0x672c))}"
+    let d = open(cid_file(codes, "Identity-H", "Japan1"))?
+    assert all_text(mut d)? == "日本"
+}
+
+test "what is lost is counted, with the font and the reason" {
+    let d = open(cid_file("93FA967B93FA", "No-Such-CMap-H", "Japan1"))?
+    let page = d.page_text(0)?
+    assert page.status.glyphs == 3
+    assert page.status.lost == 3
+    assert page.status.faults.len() == 1
+    assert page.status.faults[0].reason == .UnknownCMap
+    assert page.status.faults[0].codes == 2
+    assert !page.status.is_complete()
+    // A glyph number without any meaning is not passed off as a letter.
+    let other = open(cid_file("00410042", "Identity-H", "Identity"))?
+    let text = other.page_text(0)?
+    assert text.status.lost == 2
+    assert text.status.faults[0].reason == .NoUnicode
+    assert all_text(mut other)? == "\u{fffd}\u{fffd}"
+}
+
+test "a page whose stream cannot be unpacked is not called empty" {
+    let d = open(file_of([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 100] >>",
+        "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>",
+        "<< /Length 8 /Filter /FlateDecode >>\nstream\nnonsense\nendstream",
+    ]))?
+    assert d.page_text(0)?.status.content == .Missing
+    let info = d.inspect(0)?
+    assert info.kind == .Unreadable
+    assert info.needs_ocr
+}
+
+test "a page with nothing on it is still empty" {
+    let d = open(font_file("", "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"))?
+    assert d.page_text(0)?.status.is_complete()
+    let info = d.inspect(0)?
+    assert info.kind == .Empty
+    assert !info.needs_ocr
+}
+
+/// A TrueType font of nothing but a table for Unicode: glyph 3 is a space, 36 and on are A, B and C.
+priv const LETTERS: str = "000100000001000000000000636D6170000000000000001C0000003400000001000300010000000C000400280000000600000000000000200043FFFF000000200041FFFFFFE3FFE30001000000000000"
+
+test "letters that ToUnicode leaves out come from the table of the font itself" {
+    let map = "1 begincodespacerange <0000> <FFFF> endcodespacerange 1 beginbfchar <0014> <0031> endbfchar"
+    let d = open(font_file(
+        "BT /F1 10 Tf 20 50 Td <0014002400250026> Tj ET", "<< /Type /Font /Subtype /Type0 /BaseFont /Drawn /Encoding /Identity-H /DescendantFonts [6 0 R] /ToUnicode 9 0 R >>",
+        [
+            "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Drawn /CIDSystemInfo << /Registry (PDFAUTOCAD) /Ordering (Indentity0) /Supplement 0 >> /DW 600 /FontDescriptor 7 0 R >>",
+            "<< /Type /FontDescriptor /FontName /Drawn /Flags 4 /FontFile2 8 0 R >>",
+            "<< /Length ${LETTERS.len() + 1} /Filter /ASCIIHexDecode >>\nstream\n$LETTERS>\nendstream",
+            "<< /Length ${map.len()} >>\nstream\n$map\nendstream",
+        ],
+    ))?
+    assert all_text(mut d)? == "1ABC"
+    assert d.page_text(0)?.status.is_complete()
+}
+
+test "a damaged table of a font gives no characters" {
+    assert characters_of_glyphs(b"").is_empty()
+    assert characters_of_glyphs(b"\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00cmap\x00\x00\x00\x00\xff\xff\xff\xff\x00\x00\x00\x30").is_empty()
+}
+
+test "dingbats, the symbols of LaTeX and names with a suffix are known" {
+    for (name, glyph, expected) in [("ZapfDingbats", "a20", "✔"), ("ABCDEF+CMSY10", "mapsto", "↦"), ("ABCDEF+Roman", "one.oldstyle", "1"), ("ABCDEF+Roman", "f_i", "fi")] {
+        let d = open(font_file("BT /F1 10 Tf 20 50 Td (A) Tj ET", "<< /Type /Font /Subtype /Type1 /BaseFont /$name /FirstChar 65 /Widths [500] /Encoding << /Differences [65 /$glyph] >> >>"))?
+        assert all_text(mut d)? == expected
+    }
+}
+
+test "a return that the font says is no character is not lost text" {
+    let d = open(font_file("BT /F1 10 Tf 20 50 Td (A\\015B) Tj ET", "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /BaseEncoding /MacRomanEncoding /Differences [13 /.notdef] >> >>"))?
+    assert d.page_text(0)?.status.is_complete()
+}

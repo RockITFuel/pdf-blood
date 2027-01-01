@@ -1,6 +1,40 @@
 /// From the names of glyphs to characters.
 namespace pdf.read
 
+/// The place of `name` in a sorted list.
+priv fn place_of(names: [str], name: str) -> Option<u64> {
+    let low: u64 = 0
+    let high = names.len()
+    while low < high {
+        let middle = (low + high) / 2
+        match std.bytes.cmp(names[middle], name) { .Less => low = middle + 1, .Greater => high = middle, .Equal => return .Some(middle) }
+    }
+    .None
+}
+
+/// What a glyph is in a font whose names only mean something there: `a71` is a dot in Zapf Dingbats and a G in many others.
+fn own_symbol(font: str, name: str) -> Option<str> {
+    if !name.starts_with("a") { return .None }
+    if font.contains("Dingbats") { return if place_of(DINGBATS_NAMES, name) is .Some(i) { .Some(DINGBATS_TEXTS[i].clone()) } else { .None } }
+    if font.contains("LASY") { return if place_of(LASY_NAMES, name) is .Some(i) { .Some(LASY_TEXTS[i].clone()) } else { .None } }
+    .None
+}
+
+/// What a glyph name stands for. By the rules of the Adobe Glyph List `one.oldstyle` is a `one` and `f_t` an `f` and a `t`.
+fn glyph_text(name: str) -> Option<str> {
+    if place_of(TEX_NAMES, name) is .Some(i) { return .Some(TEX_TEXTS[i].clone()) }
+    if glyph_character(name) is .Some(code) { return .Some(character(code)) }
+    let stem = name[0..name.find(".") ?? name.len()].clone()
+    if stem.is_empty() || (stem.len() == name.len() && !stem.contains("_")) { return .None }
+    let out: str = ""
+    for part in stem.split("_") {
+        if part.is_empty() || part.contains(".") { return .None }
+        let .Some(text) = glyph_text(part) else { return .None }
+        out.push(text)
+    }
+    .Some(out)
+}
+
 fn listed_glyph(name: str) -> Option<u32> {
     let .Some(i) = pdf.object.find_name(GLYPH_NAMES, GLYPH_STARTS, name) else { return .None }
     .Some(GLYPH_VALUES[i].to_u32())
@@ -40,7 +74,10 @@ fn named_meaning(names: [str], base: Option<pdf.object.Encoding>, hexadecimal: b
     let out = Map.new<u32, str>()
     for i in 0..names.len() {
         if names[i].is_empty() { continue }
-        if listed_glyph(names[i]) is .Some(found) { out.insert(i.to_u32(), character(found)); continue }
+        if place_of(TEX_NAMES, names[i]).is_some() || listed_glyph(names[i]).is_some() {
+            if glyph_text(names[i]) is .Some(found) { out.insert(i.to_u32(), found) }
+            continue
+        }
         let text: [u8] = names[i]
         let code: u32 = 0
         match text[0] {
@@ -52,8 +89,9 @@ fn named_meaning(names: [str], base: Option<pdf.object.Encoding>, hexadecimal: b
                 else if hex_prefix(text[1..]).is_some() { return named_meaning(names, base, true) }
             },
             'u' => code = glyph_character(names[i]) ?? 0,
-            _ => if names[i] == "f_h" || names[i] == "f_t" || names[i] == "T_h" { out.insert(i.to_u32(), names[i].replace("_", "")) },
+            _ => {},
         }
+        if code == 0 { if glyph_text(names[i]) is .Some(found) { out.insert(i.to_u32(), found); continue } }
         if code == 0 || code > 0x10ffff { continue }
         if base is .Some(encoding) {
             if code.to_u64() == i { if listed_glyph(encoding.glyph(i)) is .Some(usual) { out.insert(i.to_u32(), character(usual)); continue } }
@@ -85,6 +123,8 @@ priv fn category_of(code: u32) -> Category {
 
 /// The category all characters of a glyph share, or `Plain`.
 fn category(text: str) -> Category {
+    // TeX draws these before the letter they belong to, so they have a place of their own as a letter has.
+    if text == "\u{338}" || text == "\u{20d7}" || text == "\u{20dd}" { return .Plain }
     let shared: Option<Category> = .None
     for code in text.chars() {
         let own = category_of(code)

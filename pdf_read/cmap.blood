@@ -1,8 +1,9 @@
 /// Character maps: from the bytes of a string to codes, and from codes to glyphs (`CMap`) or to text (`ToUnicode`).
 namespace pdf.read
 
-/// `sizes` says how many bytes a code takes: the first size whose ranges hold it.
-struct CMap { identity: bool, vertical: bool, sizes: [Vec<(u32, u32)>; 4], glyphs: Map<u32, u32> }
+/// `sizes` says how many bytes a code takes: the first size whose ranges hold it. `named` is a CMap that the file names and does not
+/// hold; `glyphs` are what the file adds to it.
+struct CMap { identity: bool, vertical: bool, sizes: [Vec<(u32, u32)>; 4], glyphs: Map<u32, u32>, named: Option<NamedMap> }
 
 /// What codes stand for as text. pdf.js calls a map without entries an identity: a code is then its own character.
 struct Meaning { texts: Map<u32, str>, identity: Option<(u32, u32)> }
@@ -13,11 +14,14 @@ priv const MAX_CODES: u64 = 200_000
 /// Bytes one code of a range may stand for: the most that the PDF specification allows.
 priv const MAX_TEXT: u64 = 512
 
-fn CMap.identity(vertical: bool) -> CMap { CMap { identity: true, vertical, sizes: [[], [(0, 0xffff)], [], []], glyphs: Map.new<u32, u32>() } }
+fn CMap.identity(vertical: bool) -> CMap { CMap { identity: true, vertical, sizes: [[], [(0, 0xffff)], [], []], glyphs: Map.new<u32, u32>(), named: .None } }
+
+fn CMap.of(named: NamedMap) -> CMap { CMap { identity: false, vertical: named.is_vertical(), sizes: named.sizes(), glyphs: Map.new<u32, u32>(), named: .Some(named) } }
 
 fn CMap.glyph(m: CMap, code: u32) -> u32 {
     if m.identity { return code }
-    if m.glyphs.get_view(code) is .Some(glyph) { glyph } else { code }
+    if m.glyphs.get_view(code) is .Some(glyph) { return glyph }
+    if m.named is .Some(named) { named.cid(code) } else { code }
 }
 
 /// The code at `at` and how many bytes it takes.
@@ -25,9 +29,18 @@ fn CMap.read(m: CMap, text: [u8], at: u64) -> (u32, u64) {
     let code: u32 = 0
     for size in 0u64..4 {
         code = (code << 8) | (if at + size < text.len() { text[at + size].to_u32() } else { 0 })
-        for (low, high) in m.sizes[size] { if code >= low && code <= high { return (code, size + 1) } }
+        for (low, high) in m.sizes[size] { if code >= low && code <= high && (m.named.is_none() || each_byte_within(low, high, code)) { return (code, size + 1) } }
     }
     (0, 1)
+}
+
+/// Each byte of a code has a range of its own. Files get that wrong in their own CMaps, so it only holds for those of Adobe.
+priv fn each_byte_within(low: u32, high: u32, code: u32) -> bool {
+    for shift in [0u32, 8, 16, 24] {
+        let b = (code >> shift) & 255
+        if b < (low >> shift) & 255 || b > (high >> shift) & 255 { return false }
+    }
+    true
 }
 
 priv fn whole_of(bytes: [u8]) -> u32 {
@@ -63,9 +76,9 @@ priv fn unit_at(bytes: [u8], i: u64) -> u32 {
     bytes[i * 2 - lead].to_u32() * 256 + bytes[i * 2 + 1 - lead].to_u32()
 }
 
-/// Reads a CMap with glyph numbers. `None` when it builds on a map that is not in the file.
+/// Reads a CMap with glyph numbers. `None` when it builds on a map that is not in the file and not known.
 fn parse_cmap(data: [u8]) -> Option<CMap> {
-    let out = CMap { identity: false, vertical: false, sizes: [[], [], [], []], glyphs: Map.new<u32, u32>() }
+    let out = CMap { identity: false, vertical: false, sizes: [[], [], [], []], glyphs: Map.new<u32, u32>(), named: .None }
     let at: u64 = 0
     let last = ""
     while at < data.len() {
@@ -80,8 +93,11 @@ fn parse_cmap(data: [u8]) -> Option<CMap> {
             .Word { from, to } => match std.text.from_utf8_lossy(data[from..to]) {
                 "endcmap" => break,
                 "usecmap" => {
-                    if !last.starts_with("Identity-") { return .None }
-                    if out.sizes[1].is_empty() { out.sizes[1].push((0, 0xffff)) }
+                    if last.starts_with("Identity-") { if out.sizes[1].is_empty() { out.sizes[1].push((0, 0xffff)) } } else {
+                        let .Some(named) = NamedMap.of(last) else { return .None }
+                        out.named = .Some(named)
+                        out.sizes = named.sizes()
+                    }
                 },
                 "begincodespacerange" => while two_strings(data, mut at) is .Some((low, high)) {
                     if high.len() >= 1 && high.len() <= 4 { out.sizes[high.len() - 1].push((whole_of(low), whole_of(high))) }
