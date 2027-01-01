@@ -292,14 +292,18 @@ priv fn glyph_of_code(data: [u8], code: u32) -> u32 {
 priv fn glyph_in_runs(data: [u8], table: u64, code: u32) -> u32 {
     let size = (u16_at(data, table + 6) / 2).to_u64()
     let starts = table + 16 + size * 2
-    for i in 0..size {
-        if u16_at(data, table + 14 + i * 2) < code { continue }
-        let first = u16_at(data, starts + i * 2)
-        if first > code { return 0 }
-        let place = starts + (size * 2 + i) * 2
-        let offset = u16_at(data, place).to_u64()
-        let glyph = if offset == 0 { code } else { u16_at(data, place + offset + (code - first).to_u64() * 2) }
-        return if glyph == 0 { 0 } else { (glyph + u16_at(data, starts + (size + i) * 2)) & 0xffff }
+    // The first run that ends at the code or after it.
+    let low: u64 = 0
+    let high = size
+    while low < high {
+        let middle = (low + high) / 2
+        if u16_at(data, table + 14 + middle * 2) < code { low = middle + 1 } else { high = middle }
     }
-    0
+    if low == size { return 0 }
+    let first = u16_at(data, starts + low * 2)
+    if first > code { return 0 }
+    let place = starts + (size * 2 + low) * 2
+    let offset = u16_at(data, place).to_u64()
+    let glyph = if offset == 0 { code } else { u16_at(data, place + offset + (code - first).to_u64() * 2) }
+    if glyph == 0 { 0 } else { (glyph + u16_at(data, starts + (size + low) * 2)) & 0xffff }
 }

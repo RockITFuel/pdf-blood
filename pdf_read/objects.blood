@@ -73,6 +73,26 @@ fn Document.object(mut d: Document, number: u32) -> pdf.object.Object {
     }
 }
 
+/// The file holds this object and it is null. `object` also gives null for what it cannot read.
+fn Document.says_null(mut d: Document, number: u32) -> bool {
+    if number.to_u64() >= d.places.len() { return false }
+    match d.places[number.to_u64()] {
+        .Unknown | .Free => false,
+        .At { .. } => match d.body_of(number) { .Some(at) => is_null_at(d.data, at), .None => false },
+        .Packed { stream } => {
+            d.load_pack(stream)
+            let .Some(pack) = d.packs.get_view(stream) else { return false }
+            match pack.starts.get_view(number) { .Some(at) => is_null_at(pack.data, at), .None => false }
+        },
+    }
+}
+
+priv fn is_null_at(data: [u8], from: u64) -> bool {
+    let at = from
+    skip_space(data, mut at)
+    take_word(data, mut at, b"null")
+}
+
 /// Where the object itself starts, behind `5 0 obj`.
 fn Document.body_of(mut d: Document, number: u32) -> Option<u64> {
     if number.to_u64() >= d.places.len() { return .None }

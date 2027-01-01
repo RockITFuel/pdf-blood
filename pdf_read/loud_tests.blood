@@ -272,3 +272,41 @@ test "a ToUnicode that gives U+FFFD gives nothing" {
     let d = open(drawn_file("00010002", "/Identity-H", "Identity", "/ToUnicode 9 0 R", [stream_of(map)]))?
     assert d.page_text(0)?.status.lost == 2
 }
+
+test "a page whose contents cannot be found is not empty" {
+    let whole = file_of(["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 100] >>", "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>", "null"])
+    let d = open(whole.clone())?
+    assert d.says_null(4)
+    assert !d.says_null(3)
+    assert !d.says_null(99)
+    assert d.inspect(0)?.kind == .Empty
+    let other = open(file_of(["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 100] >>", "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>", "nonsense"]))?
+    assert other.inspect(0)?.kind == .Unreadable
+}
+
+test "a later filter does not hide the damage of an earlier one" {
+    let damaged = true
+    let _ = inflate([], 1000, mut damaged)
+    let _ = inflate([0x0a], 1000, mut damaged)
+    let _ = unpack_lzw([], 1, 1000, mut damaged)
+    assert damaged
+    damaged = false
+    assert decode_ascii85(b"<~87cURD]i,\"Ebo80~>", mut damaged) == b"Hello World!"
+    assert !damaged
+}
+
+test "spaces without a font are no lost text" {
+    for content in ["BT () Tj ET", "BT ( ) Tj ET", "BT [( ) 20 <20>] TJ ET"] {
+        let d = open(font_file(content, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"))?
+        assert d.inspect(0)?.kind == .Empty
+    }
+    let d = open(font_file("BT [( ) 20 (a)] TJ ET", "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"))?
+    assert d.inspect(0)?.kind == .Unreadable
+}
+
+test "a CMap builds on a stream that its dictionary points at" {
+    let map = "/MyBase usecmap 1 begincodespacerange <0000> <FFFF> endcodespacerange 1 begincidchar <0001> 1200 endcidchar"
+    let base = "1 begincodespacerange <0000> <FFFF> endcodespacerange 1 begincidrange <0002> <0003> ${Collection.Japan1.cid_of(0x65e5)} endcidrange"
+    let d = open(drawn_file("0002", "9 0 R", "Japan1", "", [stream_of(map, "/UseCMap 10 0 R"), stream_of(base)]))?
+    assert all_text(mut d)? == "日"
+}

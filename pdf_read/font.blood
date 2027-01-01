@@ -352,11 +352,11 @@ priv const MAX_BASES: u64 = 8
 /// The CMap in a stream. It may name the map it builds on in its dictionary alone.
 priv fn Document.cmap_in(mut d: Document, number: u32, depth: u64) -> Option<CMap> {
     let .Some(data) = d.stream_bytes(number) else { return .None }
-    let .Some(map) = parse_cmap(data) else { return .None }
-    let .Some(span) = d.stream(number) else { return .Some(map) }
+    let map = parse_cmap(data)
+    let .Some(span) = d.stream(number) else { return if map.needs_base { .None } else { .Some(map) } }
     if map.named.is_some() || map.identity { return .Some(map) }
     let base: Option<CMap> = match span.dict.get_view("UseCMap") {
-        .None => return .Some(map),
+        .None => return if map.needs_base { .None } else { .Some(map) },
         .Some(.Name(name)) => if name.starts_with("Identity-") { .Some(CMap.identity(false)) } else if NamedMap.of(name) is .Some(named) { .Some(CMap.of(named)) } else { .None },
         .Some(.Ref { number: next, .. }) => if depth < MAX_BASES { d.cmap_in(next, depth + 1) } else { .None },
         _ => .None,

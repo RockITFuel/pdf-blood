@@ -11,11 +11,6 @@ priv enum Place {
     Packed { stream: u32 }
 }
 
-/// The file says where this object is.
-fn Document.is_placed(d: Document, number: u32) -> bool {
-    number.to_u64() < d.places.len() && (match d.places[number.to_u64()] { .At { .. } | .Packed { .. } => true, _ => false })
-}
-
 /// The unpacked bytes of an object stream and where each object starts in them.
 priv struct Pack { data: Vec<u8>, starts: Map<u32, u64> }
 

@@ -100,7 +100,7 @@ if !page.status.is_complete() {
 - `pdf.read` does not rasterize pages to pixels/bitmaps (it extracts structured text, positions, vector drawings, tables, Markdown, and OCR-gate inspection metadata).
 - Public-key PDF security handlers (PKCS#7 / certificate-based encryption) are not supported; `pdf.read` implements the Standard Security Handler (revisions 2–6).
 - The CMaps in UTF-8 and UTF-32, `KSC-Johab` and the collection Adobe-KR are not included. Their text is reported as lost (`FontFaultReason.UnknownCMap` or `NoUnicode`).
-- A Flate, LZW or ASCII85 stream that is cut off is reported (`ContentState.Missing`). A cut off RunLength or ASCIIHex stream is not, and neither is a Flate stream with changed bytes that still unpack: the checksum is not compared, because some writers leave it out.
+- A Flate, LZW or ASCII85 stream that is cut off is reported (`ContentState.Missing`). `inspect` only asks for OCR of such a page when nothing on it is readable, because OCR sees the same cut off page: check `status.content` too. A cut off RunLength or ASCIIHex stream is not, and neither is a Flate stream with changed bytes that still unpack: the checksum is not compared, because some writers leave it out.
 - `pdf.write` targets Standard-14 fonts (no custom TrueType font embedding or image embedding yet).
 - JPEG2000 / JBIG2 image decoders are not included.
 

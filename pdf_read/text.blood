@@ -158,8 +158,8 @@ priv fn Document.read_text(mut d: Document, mut r: Reading, data: [u8], scope: u
                 p.rescale(t)
             },
             .ShowText | .NextLineShowText | .SpacedNextLineShowText => {
-                if t.font == NO_FONT { r.status.miss(.Cut); continue }
                 let operand = c.args[c.args.len() - 1]
+                if t.font == NO_FONT { if has_letters(data[operand.from..operand.to]) { r.status.miss(.Cut) }; continue }
                 if op == .SpacedNextLineShowText { t.word_spacing = c.args[0].value; t.char_spacing = c.args[1].value }
                 if op != .ShowText { t.new_line(0.0, -t.leading) }
                 if operand.kind != .Text && operand.kind != .Hex { continue }
@@ -168,7 +168,7 @@ priv fn Document.read_text(mut d: Document, mut r: Reading, data: [u8], scope: u
                 d.show(mut r, mut p, mut t, bytes, 0.0)
             },
             .ShowSpacedText => {
-                if t.font == NO_FONT { r.status.miss(.Cut); continue }
+                if t.font == NO_FONT { if c.args[0].kind == .Array && has_letters(data[c.args[0].from + 1..c.args[0].to]) { r.status.miss(.Cut) }; continue }
                 if c.args[0].kind != .Array { r.status.miss(.Cut); break }
                 d.show_spaced(mut r, mut p, mut t, data[c.args[0].from + 1..c.args[0].to])
             },
@@ -198,6 +198,19 @@ priv fn Document.read_text(mut d: Document, mut r: Reading, data: [u8], scope: u
 }
 
 fn Content.six(c: Content) -> [f64; 6] { [c.args[0].value, c.args[1].value, c.args[2].value, c.args[3].value, c.args[4].value, c.args[5].value] }
+
+/// Whether the strings of an operand hold more than spaces.
+priv fn has_letters(operand: [u8]) -> bool {
+    let at: u64 = 0
+    while at < operand.len() {
+        match next_token(operand, mut at) catch { BadSyntax {} => return false } {
+            .Text(bytes) => for b in bytes { if b != 0 && !is_space(b) { return true } },
+            .End => return false,
+            _ => {},
+        }
+    }
+    false
+}
 
 /// A number for a name, the same for the same name.
 priv fn Reading.number_of(mut r: Reading, name: str) -> u32 {

@@ -2,8 +2,8 @@
 namespace pdf.read
 
 /// `sizes` says how many bytes a code takes: the first size whose ranges hold it. `named` is a CMap that the file names and does not
-/// hold; `glyphs` are what the file adds to it, and to an `identity`.
-struct CMap { identity: bool, vertical: bool, sizes: [Vec<(u32, u32)>; 4], glyphs: Map<u32, u32>, named: Option<NamedMap> }
+/// hold; `glyphs` are what the file adds to it, and to an `identity`. `needs_base` while it builds on a map that is still to be found.
+struct CMap { identity: bool, vertical: bool, sizes: [Vec<(u32, u32)>; 4], glyphs: Map<u32, u32>, named: Option<NamedMap>, needs_base: bool }
 
 /// What codes stand for as text. pdf.js calls a map without entries an identity: a code is then its own character.
 struct Meaning { texts: Map<u32, str>, identity: Option<(u32, u32)> }
@@ -14,9 +14,9 @@ priv const MAX_CODES: u64 = 200_000
 /// Bytes one code of a range may stand for: the most that the PDF specification allows.
 priv const MAX_TEXT: u64 = 512
 
-fn CMap.identity(vertical: bool) -> CMap { CMap { identity: true, vertical, sizes: [[], [(0, 0xffff)], [], []], glyphs: Map.new<u32, u32>(), named: .None } }
+fn CMap.identity(vertical: bool) -> CMap { CMap { identity: true, vertical, sizes: [[], [(0, 0xffff)], [], []], glyphs: Map.new<u32, u32>(), named: .None, needs_base: false } }
 
-fn CMap.of(named: NamedMap) -> CMap { CMap { identity: false, vertical: named.is_vertical(), sizes: named.sizes(), glyphs: Map.new<u32, u32>(), named: .Some(named) } }
+fn CMap.of(named: NamedMap) -> CMap { CMap { identity: false, vertical: named.is_vertical(), sizes: named.sizes(), glyphs: Map.new<u32, u32>(), named: .Some(named), needs_base: false } }
 
 fn CMap.glyph(m: CMap, code: u32) -> u32 {
     if m.glyphs.get_view(code) is .Some(glyph) { return glyph }
@@ -27,7 +27,7 @@ fn CMap.glyph(m: CMap, code: u32) -> u32 {
 
 /// This map, with the codes that it leaves out as in `below`.
 fn CMap.on(move m: CMap, below: CMap) -> CMap {
-    let out = CMap { identity: below.identity, vertical: m.vertical, sizes: m.sizes, glyphs: m.glyphs, named: below.named }
+    let out = CMap { identity: below.identity, vertical: m.vertical, sizes: m.sizes, glyphs: m.glyphs, named: below.named, needs_base: below.needs_base }
     for size in 0u64..4 { for range in below.sizes[size] { out.sizes[size].push(range) } }
     for (code, glyph) in below.glyphs.entries() { if !out.glyphs.contains(code) { out.glyphs.insert(code, glyph) } }
     out
@@ -85,9 +85,9 @@ priv fn unit_at(bytes: [u8], i: u64) -> u32 {
     bytes[i * 2 - lead].to_u32() * 256 + bytes[i * 2 + 1 - lead].to_u32()
 }
 
-/// Reads a CMap with glyph numbers. `None` when it builds on a map that is not in the file and not known.
-fn parse_cmap(data: [u8]) -> Option<CMap> {
-    let out = CMap { identity: false, vertical: false, sizes: [[], [], [], []], glyphs: Map.new<u32, u32>(), named: .None }
+/// Reads a CMap with glyph numbers.
+fn parse_cmap(data: [u8]) -> CMap {
+    let out = CMap { identity: false, vertical: false, sizes: [[], [], [], []], glyphs: Map.new<u32, u32>(), named: .None, needs_base: false }
     let at: u64 = 0
     let last = ""
     while at < data.len() {
@@ -103,7 +103,7 @@ fn parse_cmap(data: [u8]) -> Option<CMap> {
                 "endcmap" => break,
                 "usecmap" => {
                     if last.starts_with("Identity-") { out.identity = true; if out.sizes[1].is_empty() { out.sizes[1].push((0, 0xffff)) } } else {
-                        let .Some(named) = NamedMap.of(last) else { return .None }
+                        let .Some(named) = NamedMap.of(last) else { out.needs_base = true; continue }
                         out.named = .Some(named)
                         out.sizes = named.sizes()
                     }
@@ -130,7 +130,7 @@ fn parse_cmap(data: [u8]) -> Option<CMap> {
             _ => {},
         }
     }
-    .Some(out)
+    out
 }
 
 priv fn one_string(data: [u8], mut at: u64) -> Option<Vec<u8>> {

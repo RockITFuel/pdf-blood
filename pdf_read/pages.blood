@@ -129,8 +129,8 @@ fn Document.page_content(mut d: Document, page: u64) -> Vec<u8> {
     if contents is .Ref { number, .. } { if d.stream_bytes(number) is .Some(bytes) { return bytes.clone() } }
     let found = d.resolve(contents)
     let .Array(parts) = found else {
-        // Null says that there is nothing; a reference to an object that the file does not have says that something is gone.
-        d.damaged = found != .Null || (match contents { .Ref { number, .. } => !d.is_placed(number), _ => false })
+        // Null says that there is nothing. An object that is gone or cannot be read looks the same, and is not.
+        d.damaged = found != .Null || (match contents { .Ref { number, .. } => !d.says_null(number), _ => false })
         return []
     }
     let out: Vec<u8> = []

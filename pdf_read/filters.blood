@@ -49,14 +49,14 @@ priv fn ends_flushed(input: [u8]) -> bool {
 /// The checksum at the end is not looked at: AutoCAD leaves it out.
 priv fn inflate(input: [u8], limit: u64, mut damaged: bool) -> Vec<u8> {
     let out: Vec<u8> = []
-    if input.len() < 2 { damaged = !is_padding(input); return out }
+    if input.len() < 2 { if !is_padding(input) { damaged = true }; return out }
     let header = input[0].to_u64() * 256 + input[1].to_u64()
     if input[0] & 15 != 8 || header % 31 != 0 || input[1] & 0x20 != 0 { damaged = true; return out }
     match inflate_prefix(input[2..], limit, mut out) {
         .Some(.Complete { consumed, .. }) => { if consumed + MAX_TRAILER < input.len() - 2 && !is_padding(input[2 + consumed + CHECKSUM..]) { damaged = true }; return out },
         .Some(.PrefixReached { .. }) => return out,
         // Some writers flush their data and never close it: then it ends in an empty block, and all of it is there.
-        .Some(.NeedInput { .. }) => { damaged = !ends_flushed(input); return out },
+        .Some(.NeedInput { .. }) => { if !ends_flushed(input) { damaged = true }; return out },
         .None => damaged = true,
     }
     // Damaged: `std` then gives nothing back, but it does stop before the damage when it is asked for less. So the most it can
@@ -180,7 +180,7 @@ priv fn unpack_lzw(input: [u8], early: u64, limit: u64, mut damaged: bool) -> Ve
         width = if next >= 2048 { 12 } else if next >= 1024 { 11 } else if next >= 512 { 10 } else { 9 }
     }
     // It did not come to its end mark.
-    damaged = !input.is_empty()
+    if !input.is_empty() { damaged = true }
     out
 }
 
@@ -189,7 +189,9 @@ priv fn decode_ascii85(input: [u8], mut damaged: bool) -> Vec<u8> {
     let value: u64 = 0
     let count: u64 = 0
     let is_whole = false
-    for b in input {
+    // Some writers begin with the mark that opens such a text elsewhere.
+    let from: u64 = if input.len() >= 2 && input[0] == '<' && input[1] == '~' { 2 } else { 0 }
+    for b in input[from..] {
         if is_space(b) { continue }
         if b == '~' { is_whole = true; break }
         if b == 'z' && count == 0 { for _ in 0..4 { out.push(0) }; continue }
