@@ -1,0 +1,55 @@
+/// Text that cannot be read must be seen to be missing, and text in the fonts of Japan, China, Korea and TeX must be read.
+namespace pdf.read
+
+/// A page with one font, object 5; more objects follow it.
+priv fn font_file(content: str, font: str, more: [str] = []) -> Vec<u8> {
+    let objects: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 100] >>",
+        "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+        "<< /Length ${content.len()} >>\nstream\n$content\nendstream",
+        font.clone(),
+    ]
+    for object in more { objects.push(object.clone()) }
+    file_of(objects)
+}
+
+/// A font that is not in the file, with a CMap that is not either: what a Japanese PDF of the nineties has.
+priv fn cid_file(codes: str, cmap: str, ordering: str) -> Vec<u8> {
+    font_file(
+        "BT /F1 10 Tf 20 50 Td <$codes> Tj ET", "<< /Type /Font /Subtype /Type0 /BaseFont /Ryumin-Light /Encoding /$cmap /DescendantFonts [6 0 R] >>",
+        ["<< /Type /Font /Subtype /CIDFontType0 /BaseFont /Ryumin-Light /CIDSystemInfo << /Registry (Adobe) /Ordering ($ordering) /Supplement 2 >> /DW 1000 >>"],
+    )
+}
+
+priv fn all_text(mut d: Document) -> str fails { Error } {
+    let out: str = ""
+    for item in d.text(0)? { out.push(item.text) }
+    out
+}
+
+test "a Japanese page in a CMap that only has a name is read" {
+    let d = open(cid_file("93FA967B8CEA41", "90ms-RKSJ-H", "Japan1"))?
+    assert all_text(mut d)? == "日本語A"
+    let info = d.inspect(0)?
+    assert info.kind == .Text
+    assert info.readable == 4
+    assert !info.needs_ocr
+}
+
+test "a page whose text cannot be read is not called empty" {
+    let d = open(cid_file("93FA967B8CEA41", "No-Such-CMap-H", "Japan1"))?
+    let info = d.inspect(0)?
+    assert info.kind != .Empty
+    assert info.needs_ocr
+    assert info.readable == 0
+    assert info.unreadable > 0
+}
+
+test "the glyph names of TeX's symbol fonts are known" {
+    let d = open(font_file(
+        "BT /F1 10 Tf 20 50 Td (4hi\\017) Tj ET",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /ABCDEF+CMSY10 /FirstChar 0 /Widths [500] /Encoding << /Differences [15 /epsilon1 52 /triangle 104 /angbracketleft /angbracketright] >> >>",
+    ))?
+    assert all_text(mut d)? == "△⟨⟩ϵ"
+}
