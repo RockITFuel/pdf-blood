@@ -3,7 +3,7 @@
 namespace pdf.read
 
 /// The fonts of TeX.
-priv const TEX_NAMES: [str; 277] = [
+const TEX_NAMES: [str; 277] = [
     "Digamma", "Finv", "Germandbls", "Gmir", "Ifractur", "Omegainv", "Rfractur", "SS", "Yen", "angbracketleft", "angbracketright",
     "anticlockwise", "approxorequal", "archleftdown", "archrightdown", "arrowbothv", "arrowdblbothv", "arrowparrleftright",
     "arrowparrrightleft", "arrowtailleft", "arrowtailright", "arrowtripleleft", "arrowtripleright", "arrowvertexdbl", "baht",
@@ -42,7 +42,7 @@ priv const TEX_NAMES: [str; 277] = [
     "uniondbl", "unionmulti", "unionsq", "uprise", "upslope", "vector", "visiblespace", "wreathproduct", "zerooldstyle",
 ]
 
-priv const TEX_TEXTS: [str; 277] = [
+const TEX_TEXTS: [str; 277] = [
     "\u{3dc}", "\u{2132}", "\u{1e9e}", "\u{2141}", "\u{2111}", "\u{2127}", "\u{211c}", "SS", "\u{a5}", "\u{27e8}", "\u{27e9}",
     "\u{27f2}", "\u{224a}", "\u{21b6}", "\u{21b7}", "\u{2195}", "\u{21d5}", "\u{21c6}", "\u{21c4}", "\u{21a2}", "\u{21a3}",
     "\u{21da}", "\u{21db}", "\u{2016}", "\u{e3f}", "\u{2223}", "\u{2136}", "\u{226c}", "\u{25ef}", "\u{2422}", "\u{2308}",

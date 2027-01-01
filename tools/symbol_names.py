@@ -73,7 +73,7 @@ def table(name, about, text):
                 lines.append(line)
                 line = "   "
             line += f" {value},"
-        out += f"priv const {name}_{suffix}: [str; {len(pairs)}] = [\n" + "\n".join([*lines, line]) + "\n]\n\n"
+        out += f"{"" if name == "TEX" else "priv "}const {name}_{suffix}: [str; {len(pairs)}] = [\n" + "\n".join([*lines, line]) + "\n]\n\n"
     return out
 
 

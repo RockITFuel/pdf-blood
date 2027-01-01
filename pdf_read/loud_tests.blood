@@ -155,3 +155,19 @@ test "a return that the font says is no character is not lost text" {
     let d = open(font_file("BT /F1 10 Tf 20 50 Td (A\\015B) Tj ET", "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /BaseEncoding /MacRomanEncoding /Differences [13 /.notdef] >> >>"))?
     assert d.page_text(0)?.status.is_complete()
 }
+
+test "a name that TeX uses for something else has the meaning of TeX" {
+    for i in 0..TEX_NAMES.len() { assert glyph_text(TEX_NAMES[i]) == .Some(TEX_TEXTS[i].clone()) }
+}
+
+/// Every character but control and private ones.
+test "a table with thousands of overlapping runs takes no time" {
+    let count: u64 = 4000
+    let out: Vec<u8> = b"\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00cmap\x00\x00\x00\x00\x00\x00\x00\x1c\x00\x00\xff\xff\x00\x00\x00\x01\x00\x03\x00\x01\x00\x00\x00\x0c\x00\x04\xff\xff\x00\x00".to_vec()
+    out.push((count * 2 / 256).to_u8())
+    out.push((count * 2 % 256).to_u8())
+    for _ in 0..6 { out.push(0) }
+    for _ in 0..count { out.append_copy(b"\xff\xfe") }
+    for _ in 0..count * 6 + 2 { out.push(0) }
+    assert characters_of_glyphs(out).len() == 65_535 - 32 - 6_400
+}

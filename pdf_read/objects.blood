@@ -181,6 +181,11 @@ fn Document.stream_bytes(mut d: Document, number: u32) -> Option<Vec<u8>> {
     d.unpack(span)
 }
 
+/// Whether a dictionary points at a stream under `key`, without unpacking it.
+fn Document.has_stream(mut d: Document, dict: pdf.object.Dict, key: str) -> bool {
+    match dict.get_view(key) { .Some(.Ref { number, .. }) => d.stream(number).is_some(), _ => false }
+}
+
 /// The stream a dictionary points at under `key`, unpacked.
 fn Document.stream_under(mut d: Document, dict: pdf.object.Dict, key: str) -> Option<Vec<u8>> {
     let .Some(value) = dict.get_view(key) else { return .None }

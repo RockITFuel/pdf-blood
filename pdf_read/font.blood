@@ -107,11 +107,12 @@ priv fn Font.place_of_cid(f: Font, cid: u32) -> u32 {
     if at + 2 > f.places.len() { 0 } else { f.places[at].to_u32() * 256 + f.places[at + 1].to_u32() }
 }
 
-/// The place of the glyph of a code in `glyphs` of a font. Before a character counts as lost, the font program is asked.
+/// The place of the glyph of a code in `glyphs` of a font. Before a character counts as guessed or lost, the font program is asked.
 @inline
 fn Document.glyph_of(mut d: Document, font: u64, code: u32) -> u64 {
+    if d.resources.fonts[font].font.glyph_of.get_view(code) is .Some(known) { return known }
     let g = d.resources.fonts[font].font.glyph(code)
-    if d.resources.fonts[font].font.glyphs[g].source != .Lost || d.resources.fonts[font].font.is_searched { return g }
+    if d.resources.fonts[font].font.glyphs[g].source == .Known || d.resources.fonts[font].font.is_searched { return g }
     d.search_program(font)
     let _ = d.resources.fonts[font].font.glyph_of.remove(code)
     d.resources.fonts[font].font.glyph(code)
@@ -120,6 +121,11 @@ fn Document.glyph_of(mut d: Document, font: u64, code: u32) -> u64 {
 priv fn Document.search_program(mut d: Document, font: u64) {
     d.resources.fonts[font].font.is_searched = true
     let outer = d.resources.fonts[font].dict.clone()
+    let kind = d.name(outer, "Subtype") ?? ""
+    if kind != "Type0" {
+        if d.resources.fonts[font].font.meaning.identity.is_none() { d.resources.fonts[font].font.meaning = d.simple_font(outer, kind, true).meaning }
+        return
+    }
     let .Some(dict) = d.descendant(outer) else { return }
     let .Some(descriptor) = d.dict(dict, "FontDescriptor") else { return }
     let .Some(program) = d.stream_under(descriptor, "FontFile2") else { return }
@@ -165,16 +171,25 @@ priv const NONSYMBOLIC: i64 = 32
 /// Beyond every code, and with room to count on for as many names as a file can hold.
 priv const MAX_CODE: f64 = 1.0e15
 
-/// A font with one byte per code.
-priv fn Document.simple_font(mut d: Document, dict: pdf.object.Dict, kind: str) -> Font {
+/// A font with one byte per code. Its codes mean what the file says, else what the glyph names say, else what the font program names
+/// them. With `completing`, the last two are also read for a font that has the first.
+priv fn Document.simple_font(mut d: Document, dict: pdf.object.Dict, kind: str, completing: bool = false) -> Font {
     let font = Font.new()
     let descriptor = d.dict(dict, "FontDescriptor") ?? pdf.object.Dict.new()
     let described = d.dict(dict, "FontDescriptor").is_some()
     let name = d.shown_name(dict, kind)
     let base_font = d.name(dict, "BaseFont") ?? ""
+    let has_map = false
+    if move d.meaning_of(dict, dict) is .Some(meaning) { font.meaning = meaning; has_map = true }
+    // Unpacking the font program takes longer than all the rest, so it is left alone while the file says what the codes mean.
     let program: Vec<u8> = []
-    for key in ["FontFile", "FontFile2", "FontFile3"] { if program.is_empty() { program = d.stream_under(descriptor, key) ?? [] } }
-    let embedded = !program.is_empty()
+    let embedded = false
+    for key in ["FontFile", "FontFile2", "FontFile3"] {
+        if embedded { break }
+        if has_map && !completing { embedded = d.has_stream(descriptor, key); continue }
+        program = d.stream_under(descriptor, key) ?? []
+        embedded = !program.is_empty()
+    }
     let first = d.whole(dict, "FirstChar") ?? 0
 
     // The glyph names: an encoding, and the differences from it.
@@ -205,10 +220,7 @@ priv fn Document.simple_font(mut d: Document, dict: pdf.object.Dict, kind: str) 
     let encoding = base ?? default_encoding(name, kind, flags, embedded, symbol_font, differences.len() > 0)
     let names = [if differences.get_view(code.to_u32()) is .Some(glyph) { glyph.to_owned() } else { encoding.glyph(code) } for code in 0u64..256]
 
-    // What the codes mean: as the file says, else by the glyph names, else as the font program names them.
     let has_encoding = base.is_some() || differences.len() > 0
-    let has_map = false
-    if move d.meaning_of(dict, dict) is .Some(meaning) { font.meaning = meaning; has_map = true }
 
     // How wide they are: as the file says, else as the standard font it looks like.
     let stand_in_font = pdf.object.stand_in(if described { base_font } else { name })
@@ -223,27 +235,29 @@ priv fn Document.simple_font(mut d: Document, dict: pdf.object.Dict, kind: str) 
         }
         if stand_in_font == 0 { font.default_width = 600.0 }
     }
-    if font.meaning.identity.is_none() {
+    if !has_map || completing {
         // A map that leaves out a code the font draws, as those of some TeX files do, is completed in the same way.
-        let gaps = !has_map || (embedded && (has_encoding || (for code in 0u32..256 { if !font.meaning.texts.contains(code) { if font.widths.get_view(code) is .Some(width) { if width != 0.0 { break true } } } } else { false })))
-        if gaps {
-            let more = named_by_glyphs(name, names, base)
-            if embedded && base.is_none() && kind != "Type3" {
-                let own = program_encoding(program)
-                if own.is_empty() && !has_encoding && flags & SYMBOLIC != 0 && encoding != .WinAnsi && has_only_windows_names(program) { own = [pdf.object.Encoding.WinAnsi.glyph(code) for code in 0u64..256] }
-                for code in 0..own.len() {
-                    if own[code].is_empty() || differences.contains(code.to_u32()) { continue }
-                    let text = own_symbol(name, own[code]) ?? glyph_text(own[code]) ?? ""
-                    if !text.is_empty() { more.insert(code.to_u32(), text) }
-                }
+        let named = named_by_glyphs(name, names, base)
+        if embedded && base.is_none() && kind != "Type3" {
+            let own = program_encoding(program)
+            if own.is_empty() && !has_encoding && flags & SYMBOLIC != 0 && encoding != .WinAnsi && has_only_windows_names(program) { own = [pdf.object.Encoding.WinAnsi.glyph(code) for code in 0u64..256] }
+            for code in 0..own.len() {
+                if own[code].is_empty() || differences.contains(code.to_u32()) { continue }
+                let text = own_symbol(name, own[code]) ?? glyph_text(own[code]) ?? ""
+                if !text.is_empty() { named.insert(code.to_u32(), text) }
             }
-            if has_map { for code in 0u32..256 { if !font.meaning.texts.contains(code) { if more.get_view(code) is .Some(text) { font.meaning.texts.insert(code, text.to_owned()) } } } } else { font.meaning.texts = more }
         }
-    }
-    // A return or tab that ended up in a text shows nothing. In the fonts of TeX these codes are ligatures and Greek.
-    for code in 9u32..14 {
-        let is_blank = kind == "TrueType" || (!embedded && kind != "Type3") || differences.get_view(code) is .Some(".notdef")
-        if is_blank && !font.meaning.texts.contains(code) { font.meaning.texts.insert(code, " ") }
+        // A return or tab that ended up in a text shows nothing. In the fonts of TeX these codes are ligatures and Greek.
+        for code in 9u32..14 {
+            let is_blank = kind == "TrueType" || (!embedded && kind != "Type3") || differences.get_view(code) is .Some(".notdef")
+            if is_blank && !named.contains(code) { named.insert(code, " ") }
+        }
+        if has_map {
+            for code in 0u32..256 {
+                if font.meaning.texts.get_view(code) is .Some(text) { if !says_nothing(text) { continue } }
+                if named.get_view(code) is .Some(text) { font.meaning.texts.insert(code, text.to_owned()) }
+            }
+        } else { font.meaning.texts = named }
     }
     if !embedded && kind == "Type1" { for code in 0u64..256 { if names[code].is_empty() { font.empty.push(code.to_u32()) } } }
     if kind == "Type3" {
@@ -259,7 +273,7 @@ priv fn Document.simple_font(mut d: Document, dict: pdf.object.Dict, kind: str) 
 /// What the names of an encoding say, by code.
 priv fn named_by_glyphs(font: str, names: [str], base: Option<pdf.object.Encoding>) -> Map<u32, str> {
     let out = named_meaning([if glyph == ".notdef" { "" } else { glyph.clone() } for glyph in names], base)
-    for code in 0..names.len() { if own_symbol(font, names[code]) is .Some(text) { out.insert(code.to_u32(), text) } }
+    if font.contains("Dingbats") || font.contains("LASY") { for code in 0..names.len() { if own_symbol(font, names[code]) is .Some(text) { out.insert(code.to_u32(), text) } } }
     out
 }
 

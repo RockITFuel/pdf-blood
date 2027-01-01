@@ -170,6 +170,8 @@ fn has_only_windows_names(data: [u8]) -> bool {
 fn characters_of_glyphs(data: [u8]) -> Map<u32, u32> {
     let out = Map.new<u32, u32>()
     let .Some(table) = unicode_table(data) else { return out }
+    // The file chooses how many runs of codes there are and how far each goes, and they may overlap.
+    let left: u64 = 200_000
     match u16_at(data, table) {
         4 => {
             let size = (u16_at(data, table + 6) / 2).to_u64()
@@ -182,6 +184,9 @@ fn characters_of_glyphs(data: [u8]) -> Map<u32, u32> {
                 let place = starts + (size * 2 + i) * 2
                 let offset = u16_at(data, place).to_u64()
                 if last < first || starts + (size * 3) * 2 > data.len() { continue }
+                let count = (last - first).to_u64() + 1
+                if count > left { break }
+                left -= count
                 for code in first..last + 1 {
                     let glyph = code
                     if offset != 0 {
@@ -194,8 +199,6 @@ fn characters_of_glyphs(data: [u8]) -> Map<u32, u32> {
         },
         6 => for i in 0..u16_at(data, table + 8).to_u64() { add_character(mut out, u16_at(data, table + 10 + i * 2), u16_at(data, table + 6) + i.to_u32()) },
         12 => {
-            // The file chooses how many groups there are and how far each goes.
-            let left: u64 = 200_000
             for i in 0..std.num.min(u32_at(data, table + 12), data.len() / 12) {
                 let group = table + 16 + i * 12
                 let first = u32_at(data, group)
