@@ -1,0 +1,78 @@
+/// Copying pages of existing PDFs into a new document. An encrypted PDF that opens without a password is copied decrypted.
+namespace pdf.write
+
+/// Guards against cyclic or malformed PDFs when copying indirect object graphs.
+const MAX_COPY_DEPTH: u64 = 64
+
+priv struct Copier {
+    mapped: Map<u32, u32>
+    objects: Vec<pdf.object.Object>
+}
+
+priv fn Copier.copy_ref(mut c: Copier, mut src: pdf.read.Document, number: u32, depth: u64) -> pdf.object.Object {
+    if depth > MAX_COPY_DEPTH { return .Null }
+    if c.mapped.get_view(number) is .Some(existing) { return pdf.object.Object.reference(existing) }
+    // Reserve the slot before recursing so cycles settle on the assigned number.
+    let slot = (c.objects.len() + 1).to_u32()
+    c.mapped.insert(number, slot)
+    c.objects.push(.Null)
+    let raw = src.raw_object(number)
+    let rewritten = c.rewrite(mut src, raw, depth + 1)
+    c.objects[slot.to_u64() - 1] = rewritten
+    pdf.object.Object.reference(slot)
+}
+
+priv fn Copier.rewrite_dict(mut c: Copier, mut src: pdf.read.Document, d: pdf.object.Dict, depth: u64) -> pdf.object.Dict {
+    let out = pdf.object.Dict.new()
+    for i in 0..d.keys.len() {
+        let key = d.keys[i].clone()
+        if key == "Parent" || key == "StructTreeRoot" { continue }
+        out.set(key, c.rewrite(mut src, d.values[i], depth + 1))
+    }
+    out
+}
+
+priv fn Copier.rewrite(mut c: Copier, mut src: pdf.read.Document, o: pdf.object.Object, depth: u64) -> pdf.object.Object {
+    if depth > MAX_COPY_DEPTH { return .Null }
+    match o {
+        .Null | .Bool(_) | .Number(_) | .Name(_) | .Text { .. } => o.clone(),
+        .Ref { number, .. } => c.copy_ref(mut src, number, depth + 1),
+        .Array(items) => .Array([c.rewrite(mut src, item, depth + 1) for item in items]),
+        .Dictionary(dict) => .Dictionary(c.rewrite_dict(mut src, dict, depth)),
+        .Stream { dict, data } => .Stream { dict: c.rewrite_dict(mut src, dict, depth), data: data.clone() },
+    }
+}
+
+/// Appends every page of an existing PDF to this document, returning how many pages were added.
+pub fn Document.append_pdf(mut d: Document, move bytes: Vec<u8>) -> u64 fails { pdf.read.Error } { d.append_pages(move bytes, 0, std.u32.MAX_U64)? }
+
+/// Appends at most `most` pages from page `first` on, the first page being 0. Only what those pages use comes along.
+pub fn Document.append_pages(mut d: Document, move bytes: Vec<u8>, first: u64, most: u64) -> u64 fails { pdf.read.Error } {
+    let src = pdf.read.open(move bytes)?
+    let start = std.num.min(first, src.page_count())
+    let count = std.num.min(most, src.page_count() - start)
+    let copier = Copier { mapped: Map.new<u32, u32>(), objects: [] }
+    let pages: Vec<pdf.object.Dict> = []
+    for i in 0..count {
+        let dict = src.page_dict(start + i)
+        pages.push(copier.rewrite_dict(mut src, dict, 0))
+    }
+    d.sources.push(CopiedSource { pages, objects: copier.objects })
+    count
+}
+
+fn shift_dict(d: pdf.object.Dict, offset: u32) -> pdf.object.Dict {
+    let out = pdf.object.Dict.new()
+    for i in 0..d.keys.len() { out.set(d.keys[i].clone(), shift_object(d.values[i], offset)) }
+    out
+}
+
+fn shift_object(o: pdf.object.Object, offset: u32) -> pdf.object.Object {
+    match o {
+        .Null | .Bool(_) | .Number(_) | .Name(_) | .Text { .. } => o.clone(),
+        .Ref { number, generation } => .Ref { number: number + offset, generation },
+        .Array(items) => .Array([shift_object(item, offset) for item in items]),
+        .Dictionary(dict) => .Dictionary(shift_dict(dict, offset)),
+        .Stream { dict, data } => .Stream { dict: shift_dict(dict, offset), data: data.clone() },
+    }
+}

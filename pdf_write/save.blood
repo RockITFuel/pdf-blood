@@ -34,19 +34,34 @@ pub fn Document.save(d: Document) -> Vec<u8> {
     }
     // The page tree gets the next number and is written after its pages, which point to it. So its place is kept.
     let tree = (o.offsets.len() + 1).to_u32()
-    let count = std.num.max(d.drafts.len(), 1)
-    let per_page = [if i < d.drafts.len() && !d.drafts[i].content.is_empty() { 2u32 } else { 1 } for i in 0..count]
+    let count = std.num.max(d.page_count(), 1)
+    let drawn = if d.page_count() == 0 { 1u64 } else { d.drafts.len() }
+    let per_page = [if i < d.drafts.len() && !d.drafts[i].content.is_empty() { 2u32 } else { 1 } for i in 0..drawn]
     let kids: Vec<pdf.object.Object> = []
     let next = tree
     for objects in per_page { next += objects; kids.push(pdf.object.Object.reference(next)) }
+    // A source is its objects, then its pages.
+    for source in d.sources {
+        next += source.objects.len().to_u32()
+        for _ in 0..source.pages.len() { next += 1; kids.push(pdf.object.Object.reference(next)) }
+    }
     let pages = dictionary("Pages")
     pages.set("Kids", .Array(kids))
     pages.set("Count", .Number(count.to_f64()))
     let _ = o.add(.Dictionary(pages))
-    if d.drafts.is_empty() { let _ = o.add(.Dictionary(page_of(d, .None, tree, 0))) }
+    if d.page_count() == 0 { let _ = o.add(.Dictionary(page_of(d, .None, tree, 0))) }
     for i in 0..d.drafts.len() {
         let content: Option<u32> = if d.drafts[i].content.is_empty() { .None } else { .Some(o.add(d.content_of(i))) }
         let _ = o.add(.Dictionary(page_of(d, .Some(i), tree, content ?? 0)))
+    }
+    for source in d.sources {
+        let base = o.offsets.len().to_u32()
+        for object in source.objects { let _ = o.add(shift_object(object, base)) }
+        for page in source.pages {
+            let shifted = shift_dict(page, base)
+            shifted.set("Parent", pdf.object.Object.reference(tree))
+            let _ = o.add(.Dictionary(shifted))
+        }
     }
     let catalog = dictionary("Catalog")
     catalog.set("Pages", pdf.object.Object.reference(tree))

@@ -61,6 +61,36 @@ pub fn Document.is_encrypted(d: Document) -> bool { d.security.is_some() }
 /// What was unpacked of the file so far, to compare with `Limits.max_unpacked_bytes`.
 pub fn Document.unpacked_bytes(d: Document) -> u64 { d.limits.max_unpacked_bytes - d.unpack_left }
 
+/// How many pages the document has.
+pub fn Document.page_count(d: Document) -> u64 { d.pages.len() }
+
+/// The dictionary of one page with what it inherits, so that it stands on its own when it is copied.
+pub fn Document.page_dict(d: Document, page: u64) -> pdf.object.Dict {
+    let p = d.pages[page].clone()
+    let out = pdf.object.Dict.new()
+    for i in 0..p.dict.keys.len() {
+        let key = p.dict.keys[i].clone()
+        // These lead back to the page tree and the structure tree of the old file.
+        if key == "Parent" || key == "B" || key == "StructParents" || key == "Thumb" || key == "Resources" { continue }
+        out.set(key, p.dict.values[i].clone())
+    }
+    if !out.has("Type") { out.set("Type", pdf.object.Object.name("Page")) }
+    // A crop box can be inherited by a page with a media box of its own.
+    if !out.has("CropBox") && out.has("MediaBox") { out.set("CropBox", pdf.object.Object.numbers(p.view)) }
+    if !out.has("MediaBox") { out.set("MediaBox", pdf.object.Object.numbers(p.view)) }
+    if p.rotate != 0 && !out.has("Rotate") { out.set("Rotate", .Number(p.rotate.to_f64())) }
+    if !p.resources.keys.is_empty() { out.set("Resources", .Dictionary(p.resources)) }
+    out
+}
+
+/// The object behind `number`. A stream keeps its filters and its packed bytes; only encryption is taken off.
+pub fn Document.raw_object(mut d: Document, number: u32) -> pdf.object.Object {
+    let .Some(span) = d.stream(number) else { return d.object(number) }
+    let data = d.decrypted(span) ?? d.data[span.from..span.to].to_vec()
+    let dict = if d.security.is_some() { d.without_crypt(span.dict) } else { span.dict.clone() }
+    .Stream { dict, data }
+}
+
 /// One operator more; false when the page has had its share.
 @inline
 fn Document.count_operator(mut d: Document) -> bool {

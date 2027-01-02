@@ -6,7 +6,7 @@
 > **Experimental AI slop — not production software.**
 > This is an AI-generated experiment put online as-is in case anyone wants to waste some tokens exploring or building on it. Expect rough edges and no maintenance guarantees.
 
-Pure-[Blood](https://github.com/anomalyco/blood) (`0.0.28`) PDF reader (positioned text, vector drawings, Standard Security Handler decryption, structured tables, Markdown output, scan/OCR-gate inspection, CMaps, damaged-file repair), PDF writer (text, lines, rectangles, multi-page tables), and PDF cipher primitives — a zero-dependency, zero-FFI [PDF.js](https://github.com/mozilla/pdf.js) alternative for Blood.
+Pure-[Blood](https://github.com/anomalyco/blood) (`0.0.28`) PDF reader (positioned text, vector drawings, Standard Security Handler decryption, structured tables, Markdown output, scan/OCR-gate inspection, CMaps, damaged-file repair), PDF writer (text, lines, rectangles, multi-page tables, pages copied from existing PDFs), and PDF cipher primitives — a zero-dependency, zero-FFI [PDF.js](https://github.com/mozilla/pdf.js) alternative for Blood.
 
 ## Packages
 
@@ -14,7 +14,7 @@ Pure-[Blood](https://github.com/anomalyco/blood) (`0.0.28`) PDF reader (position
 | --- | --- | --- | --- |
 | `pdf.object` | `pdf_object/` | None (pure Blood) | PDF object model, byte serialization, Standard-14 font metrics, and PDF encodings |
 | `pdf.read` | `pdf_read/` | `pdf.object`, `pdf_crypt` | Reads PDFs from bytes: pages, positioned text (`TextItem`), vector drawings (`Drawing`), Standard Security Handler decryption (RC4-40/128, AES-128/256-CBC, revisions 2–6), structured tables (`Table`), Markdown output, scan/OCR-gate inspection (`PageInspection`), ToUnicode/CMaps, Flate/LZW/ASCII filters, and damaged xref repair |
-| `pdf.write` | `pdf_write/` | `pdf.object` | Generates deterministic PDF 1.7 files with Standard-14 fonts, lines, rectangles, and multi-page wrapping tables |
+| `pdf.write` | `pdf_write/` | `pdf.object`, `pdf.read` | Generates deterministic PDF 1.7 files with Standard-14 fonts, lines, rectangles, and multi-page wrapping tables, and appends pages of existing PDFs |
 | `pdf_crypt` | `pdf_crypt/` | None (pure Blood) | PDF cipher primitives (RC4, AES-128/256-CBC, ISO 32000-2 Rev 6 hash) |
 
 All four packages are **100% pure Blood** (`caps: []`, no FFI, no C libraries, no external dependencies).
@@ -44,7 +44,7 @@ deps: [
 ]
 ```
 
-`pdf.read` pulls `pdf.object` and `pdf_crypt` automatically as workspace siblings, and `pdf.write` pulls `pdf.object` — you only need to list `pdf.object` or `pdf_crypt` directly if your own code imports them.
+`pdf.read` pulls `pdf.object` and `pdf_crypt` automatically as workspace siblings, and `pdf.write` pulls `pdf.object` and `pdf.read` — you only need to list `pdf.object` or `pdf_crypt` directly if your own code imports them.
 
 ## Quick example
 
@@ -56,6 +56,17 @@ let page = doc.add_page(pdf.write.A4.0, pdf.write.A4.1)
 doc.text(page, "Hello from Blood", pdf.write.TextStyle { x: 48.0, y: 760.0, size: 18.0 })
 doc.line(page, (48.0, 748.0), (547.0, 748.0))
 let bytes: Vec<u8> = doc.save()
+```
+
+### Put a cover page before existing PDFs
+
+```blood
+let bundle = pdf.write.Document.new()
+let cover = bundle.add_page(pdf.write.A4.0, pdf.write.A4.1)
+bundle.text(cover, "Contents", pdf.write.TextStyle { x: 48.0, y: 760.0, size: 18.0 })
+let added: u64 = bundle.append_pdf(move first)?        // every page
+let part: u64 = bundle.append_pages(move second, 2, 3)? // at most 3 pages, from the third on
+let bytes: Vec<u8> = bundle.save()
 ```
 
 ### Read text, drawings, tables, Markdown, and OCR inspection from a PDF
@@ -91,7 +102,7 @@ if !page.status.is_complete() {
   - **Structured tables:** `Document.tables(page, options)` supporting ruled grids, open-border grids, horizontal-rule/zebra-band tables, and aligned text columns (`TableStrategy`: `Auto`, `Lines`, `LinesStrict`, `Text`) with `Table.cell(row, col)` and `Table.to_markdown()`.
   - **Markdown rendering:** `Document.markdown_page(page)` and `Document.markdown()` combining headings, paragraphs, and extracted tables.
   - **Scan / OCR-gate inspection:** `Document.inspect(page)` returning `PageInspection` (`PageKind`: `Text`, `Mixed`, `Scan`, `Empty`, `Unreadable`, `OcrReason`, `OcrArea`, and `LargeImage` heuristics including undecodable glyphs, poor text layers, vector drawn text, and large unread pictures).
-- **Writer (`pdf.write`):** Deterministic PDF 1.7 output, Standard-14 typefaces (`Helvetica`, `Courier`, `Times`), text width measurement and line wrapping, lines, filled/stroked rectangles, and multi-page `Table` layout.
+- **Writer (`pdf.write`):** Deterministic PDF 1.7 output, Standard-14 typefaces (`Helvetica`, `Courier`, `Times`), text width measurement and line wrapping, lines, filled/stroked rectangles, and multi-page `Table` layout. `Document.append_pdf(bytes)` and `Document.append_pages(bytes, first, most)` copy pages of existing PDFs, with their streams still packed; they come after the drawn pages. An encrypted PDF that opens without a password is copied decrypted.
 - **Objects (`pdf.object`):** All nine PDF object types (`Null`, `Bool`, `Number`, `Name`, `Text`, `Array`, `Dictionary`, `Ref`, `Stream`), ordered dictionaries, Standard-14 widths, and standard encodings.
 - **Ciphers (`pdf_crypt`):** Pure-Blood RC4, AES-128/256-CBC, and ISO 32000-2 Algorithm 2.B Revision 6 password hash (for PDF compatibility only — do not use RC4 or table-based AES to protect new secrets).
 
@@ -102,6 +113,7 @@ if !page.status.is_complete() {
 - The CMaps in UTF-8 and UTF-32, `KSC-Johab` and the collection Adobe-KR are not included. Their text is reported as lost (`FontFaultReason.UnknownCMap` or `NoUnicode`).
 - A Flate, LZW or ASCII85 stream that is cut off is reported (`ContentState.Missing`). `inspect` only asks for OCR of such a page when nothing on it is readable, because OCR sees the same cut off page: check `status.content` too. A cut off RunLength or ASCIIHex stream is not, and neither is a Flate stream with changed bytes that still unpack: the checksum is not compared, because some writers leave it out.
 - `pdf.write` targets Standard-14 fonts (no custom TrueType font embedding or image embedding yet).
+- Copied pages lose the outline, form fields list and structure tree of their file. A link to another page of the file brings that page along as an unused object, and does not lead to its copy.
 - JPEG2000 / JBIG2 image decoders are not included.
 
 ## Tests

@@ -27,8 +27,13 @@ pub struct Rectangle { x: f64, y: f64, width: f64, height: f64 }
 
 struct Draft { width: f64, height: f64, content: std.bytes.Bytes, faces: Vec<Typeface> }
 
+/// Pages copied from an existing PDF. Their references count from 1 to `objects.len()`.
+struct CopiedSource { pages: Vec<pdf.object.Dict>, objects: Vec<pdf.object.Object> }
+
 pub struct Document {
     priv drafts: Vec<Draft>
+    /// Written after the drafts, in the order they were appended.
+    priv sources: Vec<CopiedSource>
     /// In the order they were first used.
     priv faces: Vec<Typeface>
     pub title: Option<str>
@@ -45,7 +50,7 @@ pub struct Document {
 pub const A4: (f64, f64) = (595.28, 841.89)
 
 pub fn Document.new() -> Document {
-    Document { drafts: [], faces: [], title: .None, author: .None, creator: .None, producer: .None, created: .None, modified: .None, compress: false }
+    Document { drafts: [], sources: [], faces: [], title: .None, author: .None, creator: .None, producer: .None, created: .None, modified: .None, compress: false }
 }
 
 pub fn Document.add_page(mut d: Document, width: f64, height: f64) -> Page {
@@ -53,7 +58,12 @@ pub fn Document.add_page(mut d: Document, width: f64, height: f64) -> Page {
     Page { index: d.drafts.len() - 1 }
 }
 
-pub fn Document.page_count(d: Document) -> u64 { d.drafts.len() }
+/// The drawn pages and the copied ones.
+pub fn Document.page_count(d: Document) -> u64 {
+    let total = d.drafts.len()
+    for source in d.sources { total += source.pages.len() }
+    total
+}
 
 /// The name the file gives a font: its place, counted from 1.
 pub fn Document.use_font(mut d: Document, face: Typeface) -> u64 {

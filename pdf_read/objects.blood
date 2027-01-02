@@ -144,6 +144,39 @@ fn Document.stream_from(mut d: Document, from: u64, object: Option<(u32, u32)> =
     .Some(Span { dict: dict.clone(), from: at, to: end, object })
 }
 
+/// The bytes of an encrypted stream without their encryption, still packed. `None` when they are not encrypted.
+fn Document.decrypted(mut d: Document, span: Span) -> Option<Vec<u8>> {
+    if d.security.is_none() { return .None }
+    let .Some((num, gen)) = span.object else { return .None }
+    if d.starts_with_crypt(span.dict) {
+        // The filter names the cipher, and without a name it is none.
+        let first = match move d.first_of(span.dict, "DP", "DecodeParms") { .Array(items) => if !items.is_empty() { d.resolve(items[0]) } else { pdf.object.Object.Null }, other => other }
+        let .Dictionary(parms) = first else { return .None }
+        if d.name(parms, "Name") == Option<str>.Some("Identity") { return .None }
+    }
+    let .Some(sec) = d.security else { return .None }
+    if !sec.should_decrypt_stream(span.dict, num) { return .None }
+    .Some(sec.decrypt_bytes(sec.stream_cipher, num, gen, d.data[span.from..span.to]))
+}
+
+priv fn Document.starts_with_crypt(mut d: Document, dict: pdf.object.Dict) -> bool {
+    match move d.first_of(dict, "F", "Filter") {
+        .Array(items) => !items.is_empty() && d.resolve(items[0]).is_name("Crypt"),
+        other => other.is_name("Crypt"),
+    }
+}
+
+/// Without the `Crypt` filter, which means nothing in a file that is not encrypted.
+fn Document.without_crypt(mut d: Document, dict: pdf.object.Dict) -> pdf.object.Dict {
+    let out = dict.clone()
+    if !d.starts_with_crypt(dict) { return out }
+    for key in ["F", "Filter", "DP", "DecodeParms"] {
+        if !dict.has(key) { continue }
+        out.set(key, match move d.get(dict, key) { .Array(items) => if items.is_empty() { .Null } else { .Array(items[1..].to_vec()) }, _ => .Null })
+    }
+    out
+}
+
 /// `None` for an image. An unknown filter is passed over, as pdf.js does.
 fn Document.unpack(mut d: Document, span: Span) -> Option<Vec<u8>> {
     let filters: Vec<str> = []
@@ -153,23 +186,7 @@ fn Document.unpack(mut d: Document, span: Span) -> Option<Vec<u8>> {
         _ => {},
     }
     let parms = d.first_of(span.dict, "DP", "DecodeParms")
-    let current: Option<Vec<u8>> = .None
-    if d.security is .Some(sec) {
-        if span.object is .Some((num, gen)) {
-            let skip_crypt = false
-            if !filters.is_empty() && filters[0] == "Crypt" {
-                let first_parm = match parms { .Array(items) => if !items.is_empty() { d.resolve(items[0]) } else { pdf.object.Object.Null }, _ => parms.clone() }
-                if first_parm is .Dictionary(pd) {
-                    if d.name(pd, "Name") == Option<str>.Some("Identity") { skip_crypt = true }
-                } else {
-                    skip_crypt = true
-                }
-            }
-            if !skip_crypt && sec.should_decrypt_stream(span.dict, num) {
-                current = .Some(sec.decrypt_bytes(sec.stream_cipher, num, gen, d.data[span.from..span.to]))
-            }
-        }
-    }
+    let current = d.decrypted(span)
     let damaged = false
     for i in 0..filters.len() {
         let own = match parms { .Array(items) => if i < items.len() { d.resolve(items[i]) } else { pdf.object.Object.Null }, _ => parms.clone() }

@@ -1,7 +1,7 @@
-/// Makes PDF files. Pages with text, lines, rectangles and tables. Pure.
+/// Makes PDF files. Pages with text, lines, rectangles, tables and pages copied from existing PDFs. Pure.
 Package {
     name: "pdf.write"
     version: "0.1.0"
     caps: []
-    deps: [Dep { name: "pdf.object" }]
+    deps: [Dep { name: "pdf.object" }, Dep { name: "pdf.read" }]
 }

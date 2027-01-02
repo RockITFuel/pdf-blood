@@ -48,6 +48,33 @@ test "a page takes its size and turn from the nodes above it" {
     assert !d.repaired
 }
 
+test "the dictionary of a page stands on its own" {
+    let d = open(file_of([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 200 100] /CropBox [10 10 90 90] /Rotate 90 /Resources << /Font << /F1 5 0 R >> >> >>",
+        "<< /Type /Page /Parent 2 0 R /StructParents 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /CropBox [5 5 50 50] /Rotate 0 >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]))?
+    assert d.page_count() == 2
+    let first = d.page_dict(0)
+    assert !first.has("Parent") && !first.has("StructParents") && first.has("Resources")
+    assert first.get_view("MediaBox") == Option<view pdf.object.Object>.Some(pdf.object.Object.numbers([10.0, 10.0, 90.0, 90.0]))
+    assert first.get_view("Rotate") == Option<view pdf.object.Object>.Some(.Number(90.0))
+    let second = d.page_dict(1)
+    assert second.get_view("CropBox") == Option<view pdf.object.Object>.Some(pdf.object.Object.numbers([5.0, 5.0, 50.0, 50.0]))
+    assert second.get_view("Rotate") == Option<view pdf.object.Object>.Some(.Number(0.0))
+}
+
+test "a crop box from above holds for a page with its own media box" {
+    let d = open(file_of([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /CropBox [10 10 90 90] >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] >>",
+    ]))?
+    assert d.page_dict(0).get_view("CropBox") == Option<view pdf.object.Object>.Some(pdf.object.Object.numbers([10.0, 10.0, 90.0, 90.0]))
+}
+
 test "text has its place, its size and its width" {
     let d = open(page_file("BT /F1 10 Tf 20 50 Td (Hi) Tj 0 -20 Td (there) Tj ET"))?
     let items = d.text(0)?
