@@ -6,7 +6,7 @@
 > **Experimental AI slop — not production software.**
 > This is an AI-generated experiment put online as-is in case anyone wants to waste some tokens exploring or building on it. Expect rough edges and no maintenance guarantees.
 
-Pure-[Blood](https://github.com/anomalyco/blood) (`0.0.28`) PDF reader (positioned text, vector drawings, Standard Security Handler decryption, structured tables, Markdown output, scan/OCR-gate inspection, CMaps, damaged-file repair), PDF writer (text, lines, rectangles, multi-page tables, pages copied from existing PDFs), and PDF cipher primitives — a zero-dependency, zero-FFI [PDF.js](https://github.com/mozilla/pdf.js) alternative for Blood.
+Pure-[Blood](https://github.com/anomalyco/blood) (`0.0.30`) PDF reader (positioned text, vector drawings, Standard Security Handler decryption, structured tables, Markdown output, scan/OCR-gate inspection, CMaps, damaged-file repair), PDF writer (text, lines, rectangles, multi-page tables, pages copied from existing PDFs), and PDF cipher primitives — a zero-dependency, zero-FFI [PDF.js](https://github.com/mozilla/pdf.js) alternative for Blood.
 
 ## Packages
 
@@ -21,7 +21,7 @@ All four packages are **100% pure Blood** (`caps: []`, no FFI, no C libraries, n
 
 ## Install
 
-Blood `0.0.28`. Add the packages you need to `deps` in your `package.blood`, then run `blood pkg lock && blood check`. No `grants` or `allow_ffi` are required.
+Blood `0.0.30`. Add the packages you need to `deps` in your `package.blood`, then run `blood pkg lock && blood check`. No `grants` or `allow_ffi` are required.
 
 ```blood
 deps: [
