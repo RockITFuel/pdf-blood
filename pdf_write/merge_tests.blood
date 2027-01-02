@@ -1,0 +1,53 @@
+/// Combining existing PDFs behind a cover page: page counts, text, and compressed streams stay intact.
+namespace pdf.write
+
+priv fn make_doc(lines: [str], compress: bool) -> Vec<u8> {
+    let doc = Document.new()
+    doc.compress = compress
+    for line in lines {
+        let p = doc.add_page(A4.0, A4.1)
+        doc.text(p, line, TextStyle { x: 50.0, y: 750.0, size: 14.0, face: .Helvetica })
+    }
+    doc.save()
+}
+
+test "a cover page followed by two PDFs keeps every page and its text" {
+    let first = make_doc(["Report one page 1", "Report one page 2"], false)
+    let second = make_doc(["Report two compressed"], true)
+    let bundle = Document.new()
+    let cover = bundle.add_page(A4.0, A4.1)
+    let added1 = bundle.append_pdf(move first) catch { _ => { assert false; return } }
+    let added2 = bundle.append_pdf(move second) catch { _ => { assert false; return } }
+    assert added1 == 2 && added2 == 1 && bundle.page_count() == 4
+    bundle.text(cover, "Contents", TextStyle { x: 50.0, y: 790.0, size: 16.0, face: .HelveticaBold })
+    bundle.text(cover, "Report one - page 2", TextStyle { x: 50.0, y: 750.0, size: 10.0, face: .Helvetica })
+    bundle.text(cover, "Report two - page 4", TextStyle { x: 50.0, y: 734.0, size: 10.0, face: .Helvetica })
+    let saved = bundle.save()
+    let read = pdf.read.open(move saved) catch { _ => { assert false; return } }
+    assert read.page_count() == 4
+    let expected: [str; 4] = ["Contents", "Report one page 1", "Report one page 2", "Report two compressed"]
+    for i in 0u64..4 {
+        let items = read.text(i) catch { _ => { assert false; return } }
+        let joined = std.text.join([t.text.clone() for t in items], " ")
+        assert joined.contains(expected[i])
+    }
+}
+
+test "corrupt bytes are refused when appending" {
+    let bundle = Document.new()
+    let failed = (try bundle.append_pdf(b"not a pdf".to_vec())) is .Err(_)
+    assert failed
+}
+
+test "a part of a PDF is copied with its own text, and no page beyond the end" {
+    for (first, most, expected) in [(1u64, 1u64, "two"), (0, 2, "one two"), (2, 9, "three"), (3, 1, ""), (9, 9, "")] {
+        let part = Document.new()
+        let added = part.append_pages(make_doc(["one", "two", "three"], true), first, most)?
+        assert added == part.page_count()
+        if added == 0 { std.test.assert_eq_str("no page", expected, ""); continue }
+        let read = pdf.read.open(part.save())?
+        let words: Vec<str> = []
+        for i in 0..read.page_count() { for item in read.text(i)? { words.push(item.text.clone()) } }
+        std.test.assert_eq_str("pages from $first", std.text.join(words, " "), expected)
+    }
+}

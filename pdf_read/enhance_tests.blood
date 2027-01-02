@@ -163,6 +163,30 @@ test "V=5 R=6 AES-256 owner-encrypted PDF opens automatically" {
     assert d.text(0)?[0].text == "PDF 2.0 AES-256 unlocked"
 }
 
+test "a stream of an encrypted PDF is copied without its encryption" {
+    let content = "BT /F1 12 Tf 50 700 Td (Copied datasheet text) Tj ET"
+    for file in [build_v4_encrypted_pdf(content, [], b"owner-lock", false, false), build_v4_encrypted_pdf(content, [], b"owner-lock", true, true), build_v5_r6_encrypted_pdf(content)] {
+        let d = open(file.clone())?
+        let .Stream { data, .. } = d.raw_object(4) else { assert false; return }
+        std.test.assert_eq_str("content", std.text.from_utf8_lossy(data), content)
+    }
+}
+
+test "the Crypt filter goes with the encryption, and the other filters stay" {
+    let d = open(plain_page("", "", []))?
+    for (body, expected) in [
+        ("/Filter /Crypt /DecodeParms << /Name /Identity >>", "/Filter null /DecodeParms null"),
+        ("/Filter [/Crypt /FlateDecode] /DecodeParms [null << /Predictor 12 >>]", "/Filter [/FlateDecode] /DecodeParms [<< /Predictor 12 >>]"),
+        ("/Filter /FlateDecode", "/Filter /FlateDecode"),
+    ] {
+        let at: u64 = 0
+        let .Dictionary(dict) = parse_object(std.bytes.of_str("<< $body >>"), mut at) ?? .Null else { assert false; return }
+        let out = std.bytes.Bytes.new()
+        pdf.object.push_object(mut out, .Dictionary(d.without_crypt(dict)))
+        std.test.assert_eq_str(body, std.text.from_utf8_lossy(out), "<< $expected >>")
+    }
+}
+
 test "user-password-protected PDF refuses open() and succeeds with open_with_password()" {
     let content = "BT /F1 12 Tf 50 700 Td (Protected payload) Tj ET"
     let pdf = build_v4_encrypted_pdf(content, b"open-sesame", b"owner-key", true, true)
